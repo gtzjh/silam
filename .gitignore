@@ -1,5 +1,11 @@
-.worktree
+/.worktree/
+/.worktrees/
 .tmp
+*:Zone.Identifier
+/.agents/
+/.aws/
+/.codex/
+/.claude/
 
 
 bin 
@@ -369,9 +375,6 @@ vignettes/*.pdf
 # R Environment Variables
 .Renviron
 .env
-
-# pkgdown site
-docs/
 
 # translation temp files
 po/*~

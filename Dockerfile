@@ -4,7 +4,7 @@ RUN <<'APT'
 set -eu
 apt-get update --error-on=any
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl file git make perl ripgrep rsync sudo tmux unzip vim wget \
+    ca-certificates curl file git make perl ripgrep rsync sudo tmux unzip vim wget nano \
     cmake fortran-language-server g++-12 gcc-12 gdb gfortran-12 ninja-build pkgconf \
     openssh-client openssh-server \
     libblas-dev libbz2-dev libeccodes-dev libeccodes-tools liblapack-dev \

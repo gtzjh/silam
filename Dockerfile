@@ -66,11 +66,7 @@ conda_dir=/opt/miniconda3
 cat > /etc/profile.d/conda-path.sh <<PROFILE
 export PATH="${conda_dir}/bin:\$PATH"
 PROFILE
-cat > /etc/ssh/sshd_config.silam <<SSHD_CONFIG
-HostKey /var/lib/sshd/ssh_host_rsa_key
-HostKey /var/lib/sshd/ssh_host_ecdsa_key
-HostKey /var/lib/sshd/ssh_host_ed25519_key
-PidFile /run/sshd/sshd.pid
+cat > /etc/ssh/sshd_config <<SSHD_CONFIG
 PasswordAuthentication yes
 PubkeyAuthentication yes
 AuthorizedKeysFile .ssh/authorized_keys
@@ -86,7 +82,7 @@ cat >> /etc/default/ssh <<'SSH_DEFAULTS'
 # Generate missing host keys before the Debian SSH service starts.
 case "${1:-}" in
     start|restart)
-        /usr/bin/ssh-keygen -A || exit $?
+        flock /etc/ssh /usr/bin/ssh-keygen -A || exit $?
         ;;
 esac
 SSH_DEFAULTS
@@ -96,14 +92,10 @@ COPY --chmod=0755 <<'START_SSHD' /usr/local/sbin/start-sshd
 #!/bin/sh
 set -eu
 
-keygen_prefix=/run/sshd/keygen
-install -d -m 0755 /run/sshd "$keygen_prefix/etc"
-host_key_dir=/var/lib/sshd
-install -d -m 0700 "$host_key_dir"
-ln -sfT "$host_key_dir" "$keygen_prefix/etc/ssh"
-flock "$host_key_dir" ssh-keygen -A -f "$keygen_prefix"
+install -d -m 0755 /run/sshd
+flock /etc/ssh /usr/bin/ssh-keygen -A
 
-exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config.silam
+exec /usr/sbin/sshd -D -e
 START_SSHD
 
 EXPOSE 22

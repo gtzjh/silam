@@ -1,4 +1,5 @@
 /.worktree/
+/.worktrees/
 .tmp
 *:Zone.Identifier
 /.agents/

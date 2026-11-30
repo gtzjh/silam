@@ -2,14 +2,6 @@ FROM docker.io/anaconda/miniconda:26.3.2@sha256:95b6476ce5d6ef79b7e1f2d109e827a1
 
 RUN <<'APT'
 set -eu
-if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-    apt-get update --error-on=any
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates
-fi
-
-# Keep the inherited Debian security source and archive signing key.
-sed -i -E 's|^(URIs:[[:blank:]]+)https?://deb\.debian\.org/debian/?[[:blank:]]*$|\1https://mirrors.tuna.tsinghua.edu.cn/debian|' \
-    /etc/apt/sources.list.d/debian.sources
 apt-get update --error-on=any
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl file git make perl ripgrep rsync sudo tmux unzip vim wget \
@@ -27,18 +19,6 @@ ln -s g++ /usr/local/bin/c++
 rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 rm -f /etc/ssh/ssh_host_*
 APT
-
-RUN <<'CONDA'
-set -eu
-umask 022
-install -d -m 0755 /etc/conda /etc/conda/condarc.d
-cat > /etc/conda/condarc.d/silam-mirrors.yaml <<'CONDA_MIRRORS'
-channels: [defaults]
-default_channels:
-  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main
-  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
-CONDA_MIRRORS
-CONDA
 
 RUN <<'INSTALL_FPM'
 set -eu

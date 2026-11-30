@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   toypoint:
@@ -14,6 +13,7 @@ jobs:
     timeout-minutes: 45
     env:
       CONTAINER_PREFIX: silam-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      SILAM_IMAGE: silam-ci:${{ github.sha }}
     steps:
       - name: Check out the pushed commit and complete history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,37 +22,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Select the Dockerfile environment
-        id: image
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          source .github/scripts/ci-image.sh
-          select_ci_image
-
       - name: Prepare image context and results directory
-        if: steps.image.outputs.needs_build == 'true'
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/silam-image-context" "$RUNNER_TEMP/silam-ci-results" "$RUNNER_TEMP/silam-docker"
-          printf 'DOCKER_CONFIG=%s\n' "$RUNNER_TEMP/silam-docker" >> "$GITHUB_ENV"
-
-      - name: Log in to GHCR
-        if: steps.image.outputs.needs_build == 'true'
-        shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          mkdir -p "$RUNNER_TEMP/silam-image-context" "$RUNNER_TEMP/silam-ci-results"
 
       - name: Set up Docker Buildx
-        if: steps.image.outputs.needs_build == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
 
-      - name: Build the project image
-        if: steps.image.outputs.needs_build == 'true'
+      - name: Build the test image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: 'false'
@@ -62,16 +42,13 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: ${{ steps.image.outputs.image }}
+          tags: ${{ env.SILAM_IMAGE }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           no-cache: true
           pull: true
 
       - name: Compile and test GNU
-        if: steps.image.outputs.needs_build == 'true'
         shell: bash
-        env:
-          SILAM_IMAGE: ${{ steps.image.outputs.image }}
         run: |
           docker run --rm --init --pull=never \
             --name "$CONTAINER_PREFIX-gnu" \
@@ -83,10 +60,7 @@ jobs:
             bash .github/scripts/test-toypoint.sh gnu /workspace /results
 
       - name: Compile and test GNU MPI
-        if: steps.image.outputs.needs_build == 'true'
         shell: bash
-        env:
-          SILAM_IMAGE: ${{ steps.image.outputs.image }}
         run: |
           docker run --rm --init --pull=never \
             --name "$CONTAINER_PREFIX-gnumpi" \
@@ -97,28 +71,8 @@ jobs:
             "$SILAM_IMAGE" \
             bash .github/scripts/test-toypoint.sh gnumpi /workspace /results
 
-      - name: Publish the tested environment to GHCR
-        if: success() && steps.image.outputs.needs_build == 'true'
-        shell: bash
-        env:
-          SILAM_IMAGE: ${{ steps.image.outputs.image }}
-        run: |
-          push_log="$RUNNER_TEMP/silam-docker-push.log"
-          for retry_delay in 5 15 0; do
-            if docker push "$SILAM_IMAGE" 2>&1 | tee "$push_log"; then
-              exit 0
-            else
-              status=$?
-            fi
-            if (( retry_delay == 0 )) || ! grep -Fxq 'unknown blob' "$push_log"; then
-              exit "$status"
-            fi
-            printf 'GHCR returned unknown blob; retrying the tested image in %s seconds.\n' "$retry_delay"
-            sleep "$retry_delay"
-          done
-
       - name: Upload successful build logs and summaries
-        if: success() && steps.image.outputs.needs_build == 'true'
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: silam-success-${{ github.run_id }}-${{ github.run_attempt }}
@@ -129,7 +83,7 @@ jobs:
           retention-days: 7
 
       - name: Upload failure diagnostics and available output
-        if: (failure() || cancelled()) && steps.image.outputs.needs_build == 'true'
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: silam-failure-${{ github.run_id }}-${{ github.run_attempt }}
@@ -138,6 +92,6 @@ jobs:
           retention-days: 14
 
       - name: Clean up test containers
-        if: always() && steps.image.outputs.needs_build == 'true'
+        if: always()
         shell: bash
         run: docker rm --force "$CONTAINER_PREFIX-gnu" "$CONTAINER_PREFIX-gnumpi" >/dev/null 2>&1 || true

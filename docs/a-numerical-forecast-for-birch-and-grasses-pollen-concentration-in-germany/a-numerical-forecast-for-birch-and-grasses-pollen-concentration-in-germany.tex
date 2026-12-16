@@ -1,0 +1,1540 @@
+% This LaTeX document needs to be compiled with XeLaTeX.
+\documentclass[
+  10
+]{article}
+\usepackage[margin=2cm,includehead=true,includefoot=true,centering,]{geometry}
+\usepackage{xcolor}
+\usepackage{ucharclasses}
+\usepackage{hyperref}
+\usepackage{amsmath,amssymb}
+\usepackage{amsfonts}
+\usepackage[version=4]{mhchem}
+\usepackage{stmaryrd}
+\usepackage{bbold}
+\usepackage{polyglossia}
+\usepackage{fontspec}
+\usepackage{ctex}
+\usepackage[export]{adjustbox}
+\usepackage{tabularx}
+\usepackage{booktabs}
+
+\usepackage{setspace}
+\setstretch{1.2}
+
+\makeatletter
+\@ifundefined{KOMAClassName}{% if non-KOMA class
+  \IfFileExists{parskip.sty}{%
+    \usepackage{parskip}
+  }{% else
+    \setlength{\parindent}{0pt}
+    \setlength{\parskip}{6pt plus 2pt minus 1pt}}
+}{% if KOMA class
+  \KOMAoptions{parskip=half}}
+\makeatother
+\usepackage{longtable,booktabs,array}
+\newcounter{none} % for unnumbered tables
+\usepackage{calc} % for calculating minipage widths
+% Correct order of tables after \paragraph or \subparagraph
+\usepackage{etoolbox}
+\makeatletter
+\patchcmd\longtable{\par}{\if@noskipsec\mbox{}\fi\par}{}{}
+\makeatother
+% Allow footnotes in longtable head/foot
+\IfFileExists{footnotehyper.sty}{\usepackage{footnotehyper}}{\usepackage{footnote}}
+\makesavenoteenv{longtable}
+\usepackage{graphicx}
+\makeatletter
+\newsavebox\pandoc@box
+\newcommand*\pandocbounded[1]{% scales image to fit in text height/width
+  \sbox\pandoc@box{#1}%
+  \Gscale@div\@tempa{\textheight}{\dimexpr\ht\pandoc@box+\dp\pandoc@box\relax}%
+  \Gscale@div\@tempb{\linewidth}{\wd\pandoc@box}%
+  \ifdim\@tempb\p@<\@tempa\p@\let\@tempa\@tempb\fi% select the smaller of both
+  \ifdim\@tempa\p@<\p@\scalebox{\@tempa}{\usebox\pandoc@box}%
+  \else\usebox{\pandoc@box}%
+  \fi%
+}
+% Set default figure placement to htbp
+\def\fps@figure{htbp}
+\makeatother
+\setlength{\emergencystretch}{3em} % prevent overfull lines
+\providecommand{\tightlist}{%
+  \setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+
+
+\hypersetup{colorlinks=true, linkcolor=blue, filecolor=magenta, urlcolor=cyan,}
+\urlstyle{same}
+
+\usepackage{colortbl}
+\definecolor{table-row-color}{HTML}{999999}
+\definecolor{table-rule-color}{HTML}{999999}
+%\arrayrulecolor{black!40}
+\arrayrulecolor{table-rule-color}     % color of \toprule, \midrule, \bottomrule
+\setlength{\aboverulesep}{0pt}
+\setlength{\belowrulesep}{0pt}
+
+
+\setotherlanguages{english}
+\IfFontExistsTF{Source Han Serif CN}
+{\newfontfamily\chinesefont{Source Han Serif CN}}
+{\IfFontExistsTF{Noto Serif CJK SC}
+  {\newfontfamily\chinesefont{Noto Serif CJK SC}}
+  {\IfFontExistsTF{SimSun}
+    {\newfontfamily\chinesefont{SimSun}}
+    {\IfFontExistsTF{FangSong}
+      {\newfontfamily\chinesefont{FangSong}}
+      {\newfontfamily\chinesefont{Arial Unicode MS}}
+}}}
+\IfFontExistsTF{Times New Roman}
+{\newfontfamily\englishfont{Times New Roman}}
+{\IfFontExistsTF{Liberation Serif}
+  {\newfontfamily\englishfont{Liberation Serif}}
+  {\IfFontExistsTF{DejaVu Serif}
+    {\newfontfamily\englishfont{DejaVu Serif}}
+    {\newfontfamily\englishfont{Arial}}
+}}
+
+
+\author{}
+\date{}
+
+\begin{document}
+
+
+\section{A numerical forecast for~birch and~grasses pollen concentration
+in~Germany}\label{a-numerical-forecast-for-birch-and-grasses-pollen-concentration-in-germany}
+
+Mariel~Suarez‑Suarez~· Kabir~Medina~· Jesus~Rojo~·
+Rostislav~Kouznetsov~· Andreas~Uppstu~· Anders~Stangel~·
+Julia~Palamarchuk~· Stephanie~Dramburg~· Jan‑Christoph~Simon~·
+Robert~Gebauer~· Inga~Wessels~· Carsten~Schmidt‑Weber~· Jeroen~Buters~·
+Mikhail~Sofiev
+
+Received: 26 January 2026 / Accepted: 26 September 2026 / Published
+online: 12 October 2026 © The Author(s) 2026
+
+Abstract Prevention of pollen exposure is a way to assist allergic
+individuals to better cope with their disease. To enable this
+prevention, a prediction of next day(s) pollen flight is needed. The
+most accurate predictions are from numerical models which calculate the
+expected airborne pollen concentrations using simulation of emission
+combined with atmospheric dispersal processes (as in the SILAM model).
+However, current numerical models are based on historical averages and
+make predictions for the whole of Europe, which is not always optimal
+for a specific location. In this study we adapted a continental
+numerical model forecast to regional conditions in two areas in Germany:
+Bavaria in the South, and
+
+Leipzig and Berlin in eastern Germany. Eleven automatic pollen monitors
+were continuously running in these areas, allowing predicted pollen
+concentrations to be compared with observations. Adaptation of the
+modelling process to a regional scale increased the correlation (r)
+between observations and predicted pollen flight by about 38\% for birch
+(up to \(0 . 7 1 \pm 0 . 0 7 )\) and 18\% for grasses (up to
+\(0 . 5 7 { \pm } 0 . 0 9 )\) The most efective optimised parameters for
+birch pollen were; (i) adjusting the grid from a rotated to a
+non-rotated Latitude--Longitude coordinate system; (ii) updating the
+distribution and abundance map of potential pollen sources; (iii)
+adjusting the rate of pollen released in a year; and (iv) the timing
+based on temperature sum for birch. For grass pollen, the same
+parameters were optimized, except for the temperature sum. Here, for
+adjusting the timing, a phenological calendar method was used.
+
+M.~Sofiev Finnish Meteorological Institute, Helsinki, Finland
+
+S.~Dramburg Charité -- Universitäts medizin Berlin, Corporate Member
+of~Freie Universität Berlin and~Humboldt-Universität zu Berlin, Berlin,
+Germany
+
+J.-C.~Simon University of~Leipzig Medical Center, Leipzig, Germany
+
+R.~Gebauer IT Consulting Robert Gebauer, Munich, Germany
+
+\subsection{Graphical Abstract}\label{graphical-abstract}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/d3c2c61620dbdb3697f9c4906f17860b53ca98119c6dd09f4d863d5b8a8353d7.jpg}}
+
+Highlights
+
+• Adapting the numerical model SILAM from European to regional
+conditions for birch and grasses pollen clearly improved pollen flight
+predictions.
+
+• Especially adjusting the internal configuration, phenology (heat sums)
+and source map improved the forecasts.
+
+Keywords Pollen forecast~· Automatic monitors~· Hund BAA500~· Regional~·
+Local phenology~· SILAM
+
+\subsection{1 Introduction}\label{introduction}
+
+Pollen is the main cause of allergic rhinitis and allergic asthma. Birch
+(Betulaceae) and grasses (Poaceae) are the most important plant pollen
+that provoke allergic respiratory diseases in Central Europe (Biedermann
+et~ al., 2019; García-Mozo, 2017; Jaeger, 2008). Reducing exposure is
+considered a fundamental tool for limiting allergic symptoms in afected
+individuals. To better manage their symptoms individuals sensitised to
+pollen allergens should minimize outdoor exposure during days with high
+pollen concentrations. Knowing one's personal current local pollen
+concentration requires afordable and accurate pollen forecasts to
+anticipate exceedance of pollen level risk thresholds (Ravindra et~al.,
+2022).
+
+There is a wide variety of pollen prediction models, ranging from
+probabilistic (e.g.~regression models or machine learning techniques) to
+process-based models estimating the expected airborne pollen
+concentrations using mechanistic approaches based on the simulation of
+emission and dispersal atmospheric processes (Scheifinger et~ al.,
+2013). In aerobiology, developing a forecast model is still a challenge
+due to the important stochastic component of the airborne pollen
+time-series, the complex interrelationships of environmental and human
+factors involved in pollen dynamics and the intrinsic complexity of
+given pollen taxa (Hjort et~ al., 2016; Rojo et~ al., 2017; Zhang \&
+Steiner, 2022).
+
+In the case of grass pollen, modelling complexity comes from the
+diversity and ubiquitous nature of grass species belonging to the
+Poaceae family, which includes more than 11,700 plant species covering a
+wide range of ecological environments in the world (Soreng et~ al.,
+2022). Furthermore, this taxonomic family includes well-known species
+used by humans such as cereals, bamboos, and grass forage among others.
+Grasses are thus considered important for the human economy. It is
+estimated that one-fifth of the Earth's Land is covered by
+grass-dominated habitats (Grass Phylogeny Working Group et~ al., 2001).
+For the reasons previously commented, perhaps one of the main challenges
+in grass pollen modelling is to determine accurately the main potential
+spatial sources and to estimate precisely the rate of pollen emission of
+these areas (Romero-Morte et~al., 2018).
+
+Birch pollen come from less species than grass pollen. Here Betula
+pendula Roth and Betula pubescens Ehrh. are the dominant species whose
+distribution in Europe is particularly concentrated in central and
+northern regions (Beck et~al., 2016; Biedermann et~al., 2019). Birch
+species are abundant in broadleaved forests, although birches are also
+common trees in urban areas (Bogawski et~ al., 2019). The flowering of
+birch species shows a marked phenological pattern dominated mainly by
+temperature as well as other previous and current weather conditions
+(Dahl \& Strandhede, 1996; Hájková et~ al., 2020; Linkosalo et~ al.,
+2010; Picornell et~al., 2019). Therefore, the adjustment of the
+phenological component of the modelling processes is crucial to
+accurately fit the timing of pollen emission.
+
+One of the most widely used mechanistic numerical models to simulate
+pollen emission and dispersal is the System for Integrated modeLling of
+Atmospheric coMposition (SILAM) which shows robust results when running
+Europe-wide (Siljamo et~al., 2012; Sofiev et~al., 2015, 2024, 2013).
+Applying this model at the regional scale requires optimisation and
+adjustment for several internal parameters to local conditions in order
+to achieve the required accuracy (Verstraeten et~ al., 2021). In
+Germany, pollen monitoring is now based on automatic pollen monitors
+belonging to an operative extensive network (Oteros et~al., 2020). These
+devices provide pollen concentration data every 3~ h, with a delay of
+about 4~h. Allergic individuals already benefit from real-time pollen
+data. The next main topic of interest of allergic individuals is knowing
+their exposure of tomorrow. To do so, a precise modelling framework is
+needed that provides a future forecast.
+
+Thus, our aim was to provide an accurate regional scale forecast of
+airborne pollen concentrations for the following day, using only
+historical observations from automatic pollen monitors in a specific
+area. To achieve this, the SILAM model was adapted to regional
+conditions by (i) adjusting the internal configuration by changing the
+grid from a rotated to a non-rotated Latitude--Longitude coordinate
+system; (ii) updating the distribution and abundance map of potential
+pollen sources; (iii) fixing the rate of pollen released in a year; and
+(iv) optimizing the timing of pollen release based on temperature sum
+for birch, or a phenological calendar method for grasses.
+
+\subsection{2 Methods and~material}\label{methods-and-material}
+
+\subsection{2.1 Study area and pollen
+observations}\label{study-area-and-pollen-observations}
+
+The study was conducted in Germany, Central Europe. Pollen observations
+were collected from a total of eleven automatic pollen monitors, one in
+Berlin, one in Leipzig, eight from the ePIN network in Bavaria (Oteros
+et~ al., 2019) (Altötting, Feucht, Garmisch-Partenkirchen, Hof,
+Marktheidenfeld, Mindelheim, Munich and Viechtach) and one in Munich at
+the Center of Allergy and Environment Munich (ZAUM) (www.epin.Bayern.de
+and www.pollenscience.eu accessed on August 2025). The data collected
+were from a 5-year period (2021--2025) using the Helmut Hund BAA500 (Bio
+Aerosol Analyzer) automatic pollen monitors based on image recognition
+(Oteros et~ al., 2015, 2020). Although pollen data from these automatic
+devices has been available since 2019, they could only be used from 2021
+onwards because homogeneous predicted meteorological data (needed for
+the prediction) stemming from the same ICON weather model were only
+available from 2021 onwards. The temporal resolution was 3~h, from which
+an average daily value of pollen grains/m3 of air was calculated based
+on Eq.~(1).
+
+\[
+p _ {\mathrm{day}} = \frac {1}{n} \sum_ {i = 1} ^ {n} p _ {i}\tag{1}
+\]
+
+where: \(p _ { \mathrm { d a y } } \ = \mathrm { a v e r a g e }\) of
+pollen concentration on a day, n = numbers of samples collected on the
+day, and \(p _ { i } \ = { \mathrm { t h e } }\) pollen concentration of
+each sample collected.
+
+\subsection{2.2 Meteorology}\label{meteorology}
+
+Meteorological data from the model ICON (Icosahedral Nonhydrostatic) was
+downloaded from DWD (Deutscher Wetterdienst, Ofenbach, Deutschland,
+accessed August 2025). The data was provided in an hourly time
+resolution and on a regular latitude and longitude grid ranging from
+−3.94 to 20.34~ E and 43.18 to 58.08~ N with a spatial resolution of
+\(0 . 0 2 ^ { \circ } \times 0 . 0 2 ^ { \circ }\) . ICON is run with 65
+hybrid-pressure levels from the ground up to the top of the atmosphere,
+the lowest level placed at a pressure of\textasciitilde{} 300 Pa lower
+than that at the surface (corresponds to \textasciitilde{} 25~m above
+the ground in typical conditions). Out of these data, SILAM simulations
+used 53 lowest levels, thus disregarding the meteorological data above
+\textasciitilde{} 190~hPa (the stratosphere and the mesosphere) as
+irrelevant for pollen dispersion.
+
+\subsection{2.3 Model description}\label{model-description}
+
+The prediction SILAM model, is an ofline 3D chemical transport model
+(Sofiev et~al., 2015) (http://silam. fmi.fi/, accessed August 2025). The
+model is an open-code system (https://github.com/fmidev/silammodel,
+accessed August 2025). This was then set up in the environment of the
+Leibniz Supercomputing Centre (LRZ) in Garching, Germany using the
+latest version of SILAM v.5.9.1., with OMP (Open Multi-Processing) plus
+MPI (Message Passing Interface) parallelization.
+
+SILAM has a variety of transformation modules (chemical and physical),
+one of which focuses on airborne pollen forecasting. Specifications used
+for a forecast were pollen species specific. The numerical model for
+birch pollen is based on a double-threshold temperature sum model
+(Siljamo et~al., 2012; Sofiev et~al., 2013). In the case of grasses,
+emissions are calculated by multiplying the source map for each grid
+cell with the release rate determined by the combination of diferent
+gamma distributions curves, and extended until the end of the season
+(the timing is based on a phenological calendar) (Verstraeten et~al.,
+2021).
+
+The model generates a netCDF4 format as output, the tools required to
+visualise and analyse the results were Python 3.10.12, netCDF4 library,
+and NASA PanoPly netCDF data viewer (https://www.giss.nasa.
+gov/tools/panoply, accessed August 2025).
+
+\subsection{2.4 Variables adjusted to regional
+conditions}\label{variables-adjusted-to-regional-conditions}
+
+For both pollen types, we found that four parameters needed to be
+modified to adjust to regional conditions, as depicted in Fig.~ 1. These
+parameters were (i) adjusting the internal configuration of the model,
+specially by changing from a rotated grid to a nonrotated grid
+(coordinate system); (ii) testing diferent pollen source maps; adjusting
+phenology; (iii) pollen emission (pollen grains
+\(\mathrm { m } ^ { - 2 } \mathrm { y r } ^ { - 1 }\) , pollen per area
+per time); (iv) the time of flowering of birch and for grass according
+to regional parameters. Other parameters tested did not show any
+significant efect and were further omitted in our description, such as
+threshold temperature \(( 3 . 5 ~ ^ { \circ } \mathrm { C } )\) or the
+start day of temperature accumulation (1st March). There the pre-set
+values turned out to be already optimal and were employed.
+
+The evaluation parameter for validation of the predictions was the
+correlation (r) between predicted and observed pollen concentrations of
+the main pol len season (i.e.~timing), and the slope of this curve for
+the agreement for pollen emission. Each parameter in Fig.~1 was first
+tested separately and then in combination. For statistical analysis
+Python 3.10.12, Sklenar and SciPy Stats libraries were used (Virtanen
+et~ al., 2020).
+
+\subsection{2.4.1 Internal configuration}\label{internal-configuration}
+
+One principal internal configuration adjusted was changing the grid from
+rotated to a non-rotate latitude--longitude coordinate system. The model
+was originally configured on a rotated grid in which the origin (0,0)
+was redefined and located in the centre of Germany. We redefined the
+origin (0,0) to the usual reference, where the origin is the
+intersection of the equator and prime meridian. The SILAM model was
+originally developed especially for Northern countries, where it is
+necessary to use a rotated grid to reduce distortion during the
+projection, as the Earth is curved. In our case this was detrimental for
+our predictions (Bailey et~ al., 2023; Rauscher et~ al., 2010) and was
+eliminated.
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/8851a3f0c7821e45dc48f59a590e405b145efed0ae5abb14eec3a8762db24c61.jpg}}
+
+*Temperature sum: Accumulation of temperature from certain day onwards,
+**DOY: Day Of Year
+
+Fig. 1 The principal parameters we investigated for adapting the
+European forecast to regional conditions are shown for birch (left) and
+grass (right). Three main groups of parameters were identified: (i) the
+internal configuration of the model, which involved modifying the grid
+from rotated to non-rotated
+
+Another modification made to the internal configuration was the vertical
+resolution. Originally, the resolution of the horizontal grid cell was
+at 0.02° × 0.02°, with an uneven vertical resolution of 10 layers with
+thicknesses of 25, 50, 100, 200, 400, 750, 1200, 2000, 2000, and 2000~ m
+(the three uppermost layers had the same thickness). Other horizontal
+size of grids resolution was tested, but the original resolution was
+retained, as our meteorology uses the same resolution. The vertical
+layers were reduced to 7, based on the configuration used in pollen
+reanalysis (Sofiev et~al., 2024). The new thicknesses were 25, 50, 100,
+400, 1000, 2000 and 3000~m, thus reaching up to 6575~m above the ground.
+The vertical scheme of SILAM uses the subgrid information, which
+increases the efective vertical resolution of the model and allows it to
+run with few thick vertical layers still accounting for the full
+vertical resolution of meteorological fields (Sofiev, 2002).
+
+latitude--longitude (i.e.~geographical map); (ii) which pollen source
+maps should we use (we tested two for birch and six for grasses), with
+resolution is best; and (iii) phenology, optimising pollen emission and
+local pollination timing (temperature sum for birch and phenological
+calendar for grasses)
+
+The simulations used boundary conditions from the SILAM European
+simulations that were provided by FMI (Finland) following the Copernicus
+Atmosphere Monitoring Service standard setup, with the above 10 layers
+reaching up to 7725~ m above the ground. The boundary conditions were
+provided at hourly temporal resolution. The characteristics of
+atmospheric boundary layer were computed following the standard SILAM
+approach (Sofiev et~al., 2010).
+
+\subsection{2.4.2 Pollen source maps}\label{pollen-source-maps}
+
+We compared several distribution maps of birch and grasses. The
+distribution maps originally set up in SILAM for birch and grasses (see
+Fig.~ 2 a, c) were compiled and refined at European Scale with a
+resolution of 5~km (Sofiev et~al., 2006, 2013). Two distribution maps
+were tested for birch: the original map established in the model see
+Fig.~ 2a, and a map of probability of abundance of birch species
+provided by the European Atlas of Forest Tree Species with a resolution
+of 1~km, see Fig.~2b (Beck et~al., 2016; J. San-Miguel-Ayanz et~al.,
+2016).
+
+For grasses we tested six diferent source maps with a spatial resolution
+of 1km. The original map of the model (Fig.~ 2c), and five more specific
+grass sources characterised as:
+
+\begin{enumerate}
+\def\labelenumi{\roman{enumi}.}
+\item
+  Arable land: Derived from the Corine Land Cover (class 2.1) provided
+  by the Copernicus Land Monitoring Service (Copernicus Land Monitoring
+  Service, 2025a). This category comprises agricultural areas dedicated
+  to non-permanent crops (Fig.~2d).
+\item
+  Cereal crops: Derived from Monfreda et~ al.~(Monfreda et~al., 2008),
+  which includes a comprehensive, global-scale inventory mapping all
+  individual cereal crops (Fig.~2e).
+\item
+  Grasslands: Layer of grasslands provided by the Copernicus Land
+  Monitoring Service (Copernicus Land Monitoring Service, 2025b). This
+  map resource represents permanent, untilled land covered by natural,
+  semi-natural or managed grassy vegetation (Fig.~ 2f). This map
+  includes pastures and wild grasses.
+\item
+  Pastures: Derived from the Corine Land Cover (class 2.3) provided by
+  the Copernicus Land Monitoring Service (Copernicus Land Monitoring
+  Service, 2025a). This category comprises permanent, untilled and
+  regularly mowed grasslands, used for grazing (Fig.~2g).
+\item
+  Wild grasses: Layer was generated by combining the Corine Land Cover
+  and Grasslands datasets from the Copernicus Land Monitoring Service
+  (Copernicus Land Monitoring Service, 2025a, 2025b) where pastures were
+  removed from the rest of permanent grasslands. Therefore, the wild
+  grasslands category uniquely comprises permanent and untilled
+  grasslands that were not mowed for grazing (Fig.~2h).
+\end{enumerate}
+
+The Grasslands map was also tested with diferent spatial resolutions
+from \(1 0 0 \times 1 0 0\) m to 5 × 5~km grid cell, using the
+evaluation tool R statistical software (R Core Team, 2021) with the
+package ``terra'' (Hijmans R, 2025).
+
+\subsection{2.4.3 Phenology}\label{phenology}
+
+For birch, the numerical model was developed based on temperature sums.
+The accumulation of the temperature sum starts on the 60th day of the
+year (March 1st) with a threshold temperature of
+\(3 . 5 ~ ^ { \circ } \mathrm { C }\) (Sofiev et~al., 2013). When the
+sum of temperatures reaches
+\(8 7 \pm 2 . 2 \ ^ { \circ } \mathrm { C } .\) , flowering begins. This
+variable was tested by increasing or decreasing it in steps of
+\(5 { - } 1 0 ~ ^ { \circ } \mathrm { C }\) between the range
+\(- 2 0 { \mathrm { ~ } } ^ { \circ } \mathbf { C } { \mathrm { ~ t o ~ } } + 4 0 { \mathrm { ~ } } ^ { \circ } \mathbf { C } .\)
+thereby shifting the flowering season's onset to an earlier or later
+time. The end of the season was tested on the same way, originally set
+when the temperature sum reaches a value of around
+\(1 6 9 \pm 5 . 2 ~ ^ { \circ } \mathrm { C } ,\) at which point the
+season should end. In this case we also tested in steps of
+\(5 { - } 1 0 ~ ^ { \circ } \mathrm { C }\) with a range of
+\(- 3 0 ~ ^ { \circ } \mathrm { C }\) to
+\(+ 4 0 ~ ^ { \circ } \mathrm { C }\) (see Table~S1 for the specific
+values).
+
+For grasses, the flowering season was adapted to a phenological calendar
+based on European historical records (Verstraeten et~al., 2021). When
+the model reaches day \(1 4 5 \pm 1 0\) of the year, the season begins,
+and it ends when day \({ 2 2 8 \pm 8 }\) of the year is reached. Unlike
+birch, the predicted grass pollen season started too late when the
+original settings were used, we therefore brought the season forward in
+steps of 5--10 days, ranging from 5 to 30 days (see Table~S1 for the
+specific values).
+
+To estimate the pollen emission rate in our regional conditions, we
+based our calculations on the Season Pollen Integral (SPIn) for each
+year from the model versus observations Eq.~(2).
+
+\[
+p e _ {\mathrm{i,y}} = \frac {\left(S P I n _ {\mathrm{obs}}\right) _ {\mathrm{i,y}}}{\left(S P I n _ {\mathrm{for}}\right) _ {\mathrm{i,y}}} \times p e _ {\mathrm{standard}}\tag{2}
+\]
+
+where \(p e _ { \mathrm { i , y } }\) is the pollen emission calculated
+by year (y) and station (i), based on the SPIn observations and
+forecast, the \(p e _ { \mathrm { s t a n d a r d } }\) is the pollen
+emission originally establish for the SILAM model. The pollen emission
+per area per year in the original model was set at \(1 0 ^ { 8 }\)
+pollen grains~m \(^ { - 2 } \mathrm { y r } ^ { - 1 }\) for birch and
+\(2 \times 1 0 ^ { 6 }\) pollen grains
+\(\mathrm { m } ^ { - \bar { 2 } } \mathrm { y r } ^ { - 1 }\) for
+grasses. These values were calculated using database at European scale
+and were used as the original model emission estimates (Sofiev et~ al.,
+2024) (Verstraeten et~ al., 2021). The calculations from Eq.~ (2) ofer a
+general indication of the extent to which the model difers from the
+observations. The results of these calculations by station and year are
+given in Table~S3 and S4.
+
+Fig. 2 Pollen source maps specific for Germany; for birch trees (a)
+compiled by SILAM and (b) European Atlas (finally selected). For
+grasses, six diferent source maps were tested: (c) compiled by SILAM,
+(d) Arable land, (e) Cereal crops, ( ) Grasslands (finally selected for
+our model), (g) Pastures, (h) Wild grasses. For the source of the maps
+see text. The left y-axis and top x-axis indicate the map coordinates.
+The colour scale at the bottom represents the occurrence intensity
+(0--1) for all maps
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/87d6108aa48da9668a2c31d1224ce9ed34749e352fdb683d973616273579e4a8.jpg}}
+
+The diferences between observations and modelled forecasts were
+quantified, and the pollen emission was adjusted on a yearly basis
+accordingly. For birch, as the model was always overestimating, this was
+reduced over a range between − 5\%~ to~ − 80\%. On the contrary for
+grasses the model was underestimating the pollen emission rate, and the
+number was increased up to 16 times (details of the specific values
+tested can be found on Table~S2).
+
+The phenology was optimised on an annual basis, resulting in a specific
+configuration for each year. This was then averaged to derive a
+generalized configuration. The phenology parameters were systematically
+adjusted, either increasing or decreasing the original value. The
+configuration that best aligned the observations with the forecast was
+then selected. The adjustment process continued until no further
+improvements could be made to the model, at which point the model began
+to degrade. This process was carried out for both pollen types. This
+procedure resulted in year-specific values from which a uniform average
+value was calculated to fit all years.
+
+\subsection{2.4.4 Pollen emission bias
+factor}\label{pollen-emission-bias-factor}
+
+After the above adjustments, a diferent bias factor (BF) was calculated
+for each station, using a method similar to other studies in
+aerobiology. We used the BF to compare the automatic device's
+observations with the forecast (the slope i.e.~pollen emission observed
+vs predicted per day) Eq.~ (3). When BF \textgreater{} 1 (higher), it
+indicates that the model was systematically underestimating, and if BF
+\textless{} 1 (lower) the model was systematically overestimating the
+pollen emission for that location. We calculated bias factors for each
+station for each individual year.
+
+\[
+B F _ {\mathrm{s,y}} = \frac {S P I n _ {\mathrm{obs,s,y}}}{S P I n _ {\mathrm{forecast,s,y}}}\tag{3}
+\]
+
+where, \(B F _ { \mathrm { s , y } }\) is the bias factor for station s
+in year \(y , S P I n _ { \mathrm { o b s , s , y } }\) is the observe
+SPIn value at station s in year y, and
+\(S P I n _ { \mathrm { f o r e c a s t , s , y } }\) is the
+corresponding forecast SPIn value from the model.
+
+\subsection{3 Results}\label{results}
+
+The results of the individual parameters are presented first, followed
+by the results obtained from their combination.
+
+\subsection{3.1 Internal configuration}\label{internal-configuration-1}
+
+The SILAM model is configured by default with a rotated
+longitude-latitude grid (coordinate system), which we modified to a
+non-rotated grid. Figure~ 3a shows that using a non-rotated grid
+improved the correlation between the predicted and observed values for
+birch pollen concentrations, with a significant diference in almost all
+years. However, the slopes (pollen emission) in Fig.~ 3b were not
+significantly afected in almost all years. Similarly, changing the
+configuration of the grid also afected grass pollen predictions. In
+Fig.~ 3c we show in some years the impact on the correlation increased
+in other it did not. In general, the impact of changing from a rotated
+to a non-rotated grid was smaller than for birch pollen. In the slope
+(Fig.~3d) we observed a positive efect in some years, but not
+significantly diferent between the groups for all years.
+
+As the meteorology is provided in a non-rotated grid, not applying this
+extra transformation into a rotational grid also reduced computational
+power. Using the non-rotated longitude-latitude grid and reducing the
+vertical layers from 10 to 7, we reduced the processing time by 20\%.
+The subsequent experiments were then performed using the non-rotated
+latitude--longitude grid and 7 vertical layers.
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/f33238cf8d761e852f925e9900de3e1e9523e23e980febfc65f75309a1da4355.jpg}}
+
+Fig. 3 Efect of adjusting the SILAM internal configuration parameters:
+changing the grid configuration from rotated to non-rotated
+latitude-longitude (coordinate system) per year (2021--2025) for (a) and
+(b) birch or (c) and (d) grass pollen. The mean and 75\% (box) and 95\%
+(whiskers) ranges of all eleven stations and years are given. (a) and
+(c): Correlation (r,
+
+\subsection{3.2 Pollen source maps and phenological
+optimisation}\label{pollen-source-maps-and-phenological-optimisation}
+
+\subsection{3.2.1 Pollen source maps}\label{pollen-source-maps-1}
+
+Two birch distribution maps were evaluated, as shown in Fig.~ 2 a, b.
+The evaluation parameters were the timing of the main pollen season (r),
+Fig.~4a and the pollen emission (slope, Fig.~4 b) of the curves for
+predicted versus observed pollen concentrations (shown by years on Fig.~
+S1). The results show that, in general, the correlation is slightly
+higher when using the European Atlas map than when using the map
+compiled by SILAM, for all years and all stations. Using the European
+Atlas map also reduces the number of underestimated stations in terms of
+pollen emission.
+
+For grasses pollen we experimented with diferent six source maps, due to
+species belonging to this family grow in very diverse environments like
+for instance wild grasslands, pastures, croplands, periurban and urban
+areas, and others (Grass Phylogeny Working Group et~ al., 2001). In
+Fig.~ 5 we show the results of testing these grass distribution maps on
+a) the correlation and b) the slope (shown by years on Fig.~S2). The
+Grassland and Pastures maps performed best, the map compiled by SILAM
+performed moderately, and the Arables, Cereals and Wild maps performed
+worst.
+
+agreement between measured and predicted in pollen timing), (b) and (d):
+Slope of the curve (agreement in pollen emission intensity between
+measured and predicted). The respective significant diferences (t-test)
+are noted at the top of the figures, along with the corresponding
+p-values
+
+Nowadays, grasses distribution maps with a higher resolution exist. To
+test whether a higher-resolution map would benefit the model, we
+compared maps with grid cells ranging from 100 × 100~m to 5 × 5~km, as
+shown in Fig.~ 5c--d.~The results showed that the model started to
+degrade when the map resolution was lower than 1 × 1~km grid cell, and
+that it showed the same performance up to 5 × 5~km grid cells.
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/0a7607637a7b09c4dcab2e81188a2ba19568f3b4ded02448a511b41ad983f381.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/13bd54c6a03afcec95ce8673c6cf59994cc50634dd781e3b7a74b7da35c81096.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/4743db3985504958a21f3fb0ffb2dff1443b1bccfe7bcbc538c86bb0ea8c8576.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/f7e30298fafa5bdca9eb1b82bf132d702d385b8897cbad8f89a4b691800008da.jpg}}
+
+Beginning of season by year (Heat Sum)
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/a77e943ce837d724d8258a61101ee3905938269c913bf2c2a370c00419dce06d.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/379ad0fe328d9e825f488714de6b8314d6a0c74416ec8c48587d1aa8ff19bcff.jpg}}
+
+End of season by year (Heat Sum)
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/478b7187ec656557960070b179b43cff87e5380d98ec518e6a673c0f72ba0e91.jpg}}
+
+\begin{enumerate}
+\def\labelenumi{\alph{enumi})}
+\setcounter{enumi}{7}
+\tightlist
+\item
+\end{enumerate}
+
+Fig. 4 Airborne birch pollen: Efect of changes of map distributions and
+phenological parameters on correlation (timing) or slope (pollen
+emission) of the curve of predicted values compared to those observed at
+the eleven stations in the years 2021--2025; (a) a comparison of two
+distribution maps on correlation and (b) on the slope of the curve; (c)
+efect of changing the pre-set pollen emission released by the model
+during a season on correlation and (d) on the slope, the pollen emission
+rate \(( 1 0 ^ { 8 }\) pollen grains~ m
+\(^ { - 2 } \mathrm { y r } ^ { - 1 } )\) was reduced in
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/f8dec1d877b80962c0854f4259e617dd1e282292a780def4e7608a97d3562526.jpg}}
+
+steps from − 5\% to − 80\%; (e) and (f) changes in correlation and slope
+when adjusting the temperature sum for the start of flowering season
+(around \(8 7 \pm 2 . 1 9 \ ^ { \circ } \mathrm { C } )\) , which was
+gradually decreased
+\(\mathrm { t o } - 2 0 \ \mathrm { ^ { \circ } C }\) or increased
+\(+ 4 0 \ ^ { \circ } \mathrm { C } ;\) (g) r and (h) slope for the end
+of the flowering season, temperature sum around
+\(1 6 9 \pm 5 . 1 8 ~ ^ { \circ } \mathrm { C }\) , gradually decreased
+\(\mathrm { t o } ~ - 3 0 ~ ^ { \circ } \mathrm { C }\) and increased
+\(\mathrm { t o } + 4 0 \ ^ { \circ } \mathrm { C } .\) . The y-axis of
+the slope is shown on a square-root scale
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/69723881b1c5de3be43eb16e146ecb5348c2b50ad98a9bd20444dfaf0e277183.jpg}}
+
+Fig. 5 Airborne grasses pollen: Efect of changes in map distribution
+(with diferent resolutions) and phenological parameters on the
+correlation (timing) or slope (pollen emission) of the curve of
+predicted values compared to those observed at the eleven stations in
+the years 2021--2025; (a) the efect on correlation and (b) the slope of
+six diferent distribution maps; (c) r and (d) slope of the comparison of
+maps of diferent res-
+
+\subsection{3.2.2 Phenological
+optimisation}\label{phenological-optimisation}
+
+In terms of phenology, the results showed that the model overestimated
+the emission of birch pollen per area in all years. To address, this
+issue, we adjusted the initial pollen emission rate of \(1 0 ^ { 8 }\)
+pollen grains \(\mathrm { m } ^ { - 2 } \mathrm { y r } ^ { - 1 }\) by
+values ranging from − 5 to − 80\%. This reduction was done based on the
+results of applying Eq.~(2), for which the SPIn values for the forecast
+and observation were calculated for each year and then multiplied by the
+pollen emission rate (see Table~ S3). This table shows the deviation
+between the forecast and the observations. Figure~4 shows the (c)
+correlation and (d) slope of the predicted versus observed values. The
+results show that a reduction of up to 80\% was required for the years
+2021, 2023 and 2025, whereas for the other two years a reduction of 20\%
+or 40\% was suficient for the years 2022 and 2024. After this point, the
+model started to underestimate. The correlation remained unafected, as
+this variable primarily adjusts the pollen emissions.
+
+olution (from \(1 0 0 \times 1 0 0\) m to \(5 \times 5\) km grid cell;
+(e) changes in correlation and (f) slope when increasing the pollen
+emission rate \(( 2 \times 1 0 ^ { 6 }\) pollen grains
+\(\mathbf { m } ^ { - 2 } \mathbf { y } \mathbf { r } ^ { - 1 } )\) in
+steps from 2.5 to 16 times; (g) r and (h) slope of modifying the
+beginning of the flowering season around day \(1 4 5 \pm 1 0\) of the
+year which was gradually reduced to 30 days. The y-axis of the slope is
+shown on a square-root scale
+
+The model however underestimated the pollen emission for grasses.
+Therefore, we increased the original model's pollen emission rate per
+area \(( 2 \times 1 0 ^ { 6 }\) pollen grains
+\(\mathrm { m } ^ { - \bar { 2 } } \mathrm { y r } ^ { - 1 } )\) in
+steps until the model emitted up to 16 times more pollen (see Fig.~ 5
+e--f). As with birch, this increase was based on the results of Eq.~ (2)
+(see Table~ S4). The results showed that a 16-fold increase was required
+in the year 2023, when the model underestimated the pollen emission the
+most. An 11-fold increase was required in 2024, a sevenfold increase in
+the years 2022 and 2025, and only a 2.5-fold increase in 2021.
+Consequently, we observed that a diferent adjustment per years were
+needed to adjust the slope to about 1 (i.e.~predicted fitted observed
+amounts). As expected, the correlation (i.e.~timing) remained unafected
+by changing the emitted pollen.
+
+The timing of the birch pollen season is based on an accumulated
+temperature sum (Sofiev et~al., 2013). We adjusted the initial start of
+pollination, which was initially set at around
+\(8 7 \pm 2 . 2 \ ^ { \circ } \mathrm { C }\) for all the stations. This
+value was then decreased and increased in steps of
+\(5 { - } 1 0 ~ ^ { \circ } \mathrm { C }\) over the range from
+\(- 2 0 ~ ^ { \circ } \mathrm { C }\) to
+\(4 0 ~ ^ { \circ } \mathrm { C }\) (see Table~S1 for specific values).
+The statistical parameter most afected was the correlation (the
+evaluation parameter for timing); see Fig.~ 4 (e) correlation and (f)
+slope (shown by years on Fig.~ S1). Increasing the temperature sum by
+around \(+ 2 0 ~ ^ { \circ } \mathrm { C }\) (to
+\(1 0 7 \pm 2 . 2 \ ^ { \circ } \mathrm { C } )\) improved the forecast,
+which then started to deteriorate for the years 2023--2025. This was
+achieved by increasing the temperature sum by
+\(+ 5 ~ ^ { \circ } \mathrm { C } ~ ( 9 2 \pm 2 . 2 ~ ^ { \circ } \mathrm { C } )\)
+for 2022 and reducing of \(- 5 ~ ^ { \circ } \mathrm { C }\)
+\(( 8 2 \pm 2 . 2 \ ^ { \circ } \mathrm { C } )\) for the 2021. The
+slope remained unaffected except in some cases where the temperature sum
+was increased by \(+ 1 0 ^ { \circ } \mathrm { C } .\)
+
+For the end of the flowering season, the original setup for all stations
+was around \(1 6 9 \pm 5 . 2 \ ^ { \circ } \mathrm { C }\) . This value
+also was decreased in steps of \(5 ~ ^ { \circ } \mathrm { C }\) or
+\(1 0 ~ ^ { \circ } \mathrm { C }\) within the range
+\(- 3 0 { } ^ { \circ } \mathbf { C } \mathrm { \ t o \ } + 4 0 { } ^ { \circ } \mathbf { C }\)
+(see Table~S1 for the specific values). Figure~ 4 shows (g) the
+correlation and (h) the slope (shown by years on Fig.~ S2). As with the
+beginning of the season, the correlation improved over the same three
+years (2023--2025), by increasing the heat sum accumulation by
+\(+ 3 0 ~ ^ { \circ } \mathrm { C }\) (to
+\(1 9 9 \pm 5 . 2 \ ^ { \circ } \mathrm { C } )\) . In 2022, no increase
+or decrease was necessary, as the model degraded in both directions. In
+2021 a decrease of
+\(2 0 \ ^ { \circ } \mathrm { C } \ ( 1 4 9 \pm 5 . 1 8 \ ^ { \circ } \mathrm { C } )\)
+was required.
+
+Finally, we adjusted the pollination time for grasses, for which the
+model uses a phenological calendar. Flowering begins around day
+\(1 4 5 \pm 1 0\) of the year (DOY) and finishes around day
+\({ 2 2 8 \pm 8 }\) DOY in all the stations. We observed, in all years,
+that the model's original forecast was consistently too late compared to
+the observations. Thus, we tested the efect of reducing the start of the
+pollen season by gradually decreasing the start day in steps of 5 days
+or 20 days, ranging from 5 to 30 days earlier (see Table~ S1 for
+specific values). The Fig.~ S2 (g) shows that the maximum improvement in
+correlation was reached when the season started 15 days
+\(( 1 3 0 \pm 1 0 ~ \mathrm { D O Y } )\) earlier in the years
+2023--2025, 20 days \(( 1 2 5 \pm 1 0 \mathrm { { D O Y } ) }\) earlier
+in 2022, and only 5 days \(( 1 4 0 \pm 1 0 \mathrm { { D O Y } ) }\)
+earlier in 2021.
+
+\subsection{3.3 Adjusted model to regional
+conditions}\label{adjusted-model-to-regional-conditions}
+
+After evaluating the diferent configurations in Sect.~3.1 and 3.2, we
+combined all the optimal variables. This gave us the best configuration
+for forecasting both birch and grass pollen at a German regional scale.
+For birch the results show that, in most of the years it was necessary
+to increase the temperature sum by
+\(5 { - } 2 0 ~ ^ { \circ } \mathrm { C }\) and reduce the pollen
+emission by 10\% compared with the original configuration of SILAM (see
+Fig.~ 4 and Table~ S5). In the case of grasses, the regional season
+started 5--15 days earlier in all years, and the pollen emission needed
+to be increased by 2.5--14-folds (see Fig.~5 and Table~S5).
+
+The final optimized time series for all the station and seasons are
+shown in the Fig.~S3 (a) birch and (b) grass, where pollen observations
+from the eleven automatic monitors (blue line) were compared with the
+initial forecast conditions (red line) and the forecast adjusted to
+regional conditions (green line).
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/e340bc040a5308131b860f30664adacf4e0b934df9fb8affa0df91bf7f0ea99d.jpg}}
+
+Fig. 6 Systematic over- or underestimation by year and by station for
+(a) birch and (b) grasses. The dashed red horizontal line indicates no
+bias, and the model is correct (SF = 1, no bias factor), the dashed blue
+line shows a limit when the model is
+
+Even after using all optimised parameters, we still observed that the
+pollen levels were systematically over- or underestimated depending on
+the stations and year. To verify which stations were still over- or
+underestimating the pollen emission, a bias factor (BF) was calculated
+for each station and year. See Fig.~6 (a) birch and (b) grasses. Here
+the red dashed horizontal line
+
+2 times lower (underestimating), and 0.5 when the model is 2 times more
+than the observations (overestimating). The y-axis is shown on a
+square-root scale to improve the visibility of values close to one
+
+BF=1 means that there is no bias. The blue dashed line BF=2 indicates
+that the model underestimates by factor of two, while BF=0.5 indicates
+that the model overestimating by a factor of two. For birch and grass,
+around 50\% of the stations were over- or underestimated. The name of
+each station is abbreviated: the first two letters DE, which stand for
+Deutschland (Germany), plus the first four letters of each city's name.
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/1b767534f22007f8953f8c477c177124baa113f052762be8f09f08d6aaccc054.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/1a981146832e72770ab9b29a3cd71dd5fdb77c6af85e26e917abbdb108c309bc.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/5c10e09352645b2a2283e3e9946f8a0238db7241f55cb08a545a803e6d990683.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/21431e6d4af6bfa9fdd5778ed727ff6d8884f099fde589e53632bffdb2799d2c.jpg}}
+
+\pandocbounded{\includegraphics[keepaspectratio,alt={image}]{images/dd675bf41e9d4ece1500e1b96f814d08da9c441f815560d13cae8e50a764b783.jpg}}
+
+{\def\LTcaptype{none} % do not increment counter
+\begin{longtable}[]{@{}|l|l|l|l|@{}}
+\toprule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\hline
+e) & Parameters & Standard configuration & Regional adjustments \\
+\hline
+\multicolumn{2}{@{}l}{%
+Internal configuration} & Rotated grid Lat-Lon & Non-rotated grid
+Lat-Lon \\
+\hline
+\multicolumn{2}{@{}l}{%
+Map distribution} & Compiled by SILAM & European Map \\
+\hline
+\multicolumn{2}{@{}l}{%
+Map resolution (km)} & 5 & 1 \\
+\hline
+\multicolumn{2}{@{}l}{%
+Amount pollen (pollen grains m\^{}\{-2\}yr\^{}\{-1\})} & 10\^{}\{8\} &
+4.2 \textbackslash times 10\^{}\{7\} \\
+\hline
+\multicolumn{2}{@{}l}{%
+Start heat sum* (\^{}\{\textbackslash circ\}C)} & 87 \textbackslash pm
+2.19 & 97 \textbackslash pm 2.19 \\
+\hline
+\multicolumn{2}{@{}l}{%
+End heat sum* (\^{}\{\textbackslash circ\}C)} & 169 \textbackslash pm
+5.18 & 179 \textbackslash pm 5.18 \\
+\hline
+\end{longtable}
+}
+
+*Heat sum: Accumulation of temperature from certain day onwards
+
+Fig. 7 Comparison of the standard configuration with the configuration
+adjusted to regional conditions. For birch (a) correlation and (b)
+slope. For grasses (c) the correlation, (d) the slope. The y-axis of the
+slope is shown on a square-root scale.
+
+{\def\LTcaptype{none} % do not increment counter
+\begin{longtable}[]{@{}|l|l|l|@{}}
+\toprule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\hline
+\multicolumn{3}{@{}l@{}}{%
+f)} \\
+\hline
+Parameters & Standard configuration & Regional adjustments \\
+\hline
+Internal configuration & Rotated grid Lat-Lon & Non-rotated grid
+Lat-Lon \\
+\hline
+Map distribution & Compiled by SILAM & Grassland (Copernicus) \\
+\hline
+Map resolution (km) & 5 & 1 \\
+\hline
+Amount pollen (pollen grains m\^{}\{-2\}yr\^{}\{-1\}) & 2
+\textbackslash times 10\^{}\{6\} & 4.7 \textbackslash times
+10\^{}\{7\} \\
+\hline
+Start season (DOY*) & 145 \textbackslash pm 10.5 & 133 \textbackslash pm
+10.5 \\
+\hline
+End season (DOY*) & 228 \textbackslash pm 8.4 & 216 \textbackslash pm
+8.4 \\
+\hline
+\end{longtable}
+}
+
+*DOY: Day of Year
+
+The respective significant diference (t-test) is shown at the top of the
+figures with the respective p-value. The principal parameters are
+detailed for (e) birch and (f) grasses
+
+Having obtained an optimal configuration for each year (see Fig.~S3), we
+analysed the pattern across all years and all stations. Figure~ 7 shows
+a comparison between the standard configuration and the one common
+optimal configuration for all the years. For birch, Figure~7a shows that
+the correlation improved significantly for almost all years, except at
+three stations in 2021. As for the slope Fig.~7b, we were able to adjust
+the pollen emission predictions to be close to 1. Similar results were
+obtained for grasses. Fig.~ 7c shows that the correlation improved in
+all the years, and Fig.~7d shows that the slope also improved, although
+not being an exact match with the observations.
+
+\subsection{4 Discussions}\label{discussions}
+
+\subsection{4.1 Internal configuration}\label{internal-configuration-2}
+
+The first parameter we adjusted to go from European to regional scale
+was the internal configuration, which was changed from a rotated to a
+non-rotated Latitude--Longitude grid. Although this should not afect the
+forecast result, Fig.~3 shows that it did influence the predictions for
+both pollen types. These diferences may be attributed to the remapping
+of the grid, since the geometry of the grid can influence the numerical
+solutions of atmospheric models and can shift precipitation (Bailey et~
+al., 2023) and temperature (Rauscher et~ al., 2010) patterns.
+Additionally, errors may have been introduced during the transformation
+of the meteorological grid (Nievinski \& Santos, 2007). Consequently,
+changes in meteorological conditions may afect the pollen forecast as we
+observed in this case.
+
+Although both pollen type forecasts showed a change in performance, the
+birch pollen forecast benefitted most compared to the grasses pollen
+forecast. The birch pollen forecast is highly sensitive to changes in
+meteorological parameters because its timing is based on accumulated
+temperature sums (Siljamo et~ al., 2012; Sofiev et~ al., 2013). It is
+therefore possible that the temperature was afected during the grid
+transformation, which modified the forecast.
+
+\subsection{4.2 Vegetation maps}\label{vegetation-maps}
+
+The distribution of pollen sources, including their presence and
+abundance, is considered as `crucial' and a `key input' for pollen
+forecasting (Kurganskiy et~al., 2020; Zhu et~al., 2024; Zink et~al.,
+2017). Without these sources maps, the model cannot realistically
+calculate the pollen emissions or their origin (Katz \& Batterman, 2019;
+Kurganskiy et~al., 2020; Zink et~al., 2017). Changing the source in
+other studies has been shown to afect the simulated pollen,
+demonstrating the model's high sensitivity to source distribution
+(Tagliaferro et~ al., 2024). In this context, diferent vegetation maps
+were tested for both, birch and grasses.
+
+The European Atlas of Forest Tree Species showed a better performance
+for birch (see Fig.~4a). This may be because it is a rigorous,
+up-to-date map of birch tree abundance (J. San-Miguel-Ayanz et~ al.,
+2016). The map was also used in a previous study which compared
+historical pollen observation from manual traps in Bavaria. That study
+showed that the abundance of birch trees explained the spatial
+variability of the annual pollen load quite well (Rojo et~ al., 2021).
+The following tests, such as adjusting the phenology were performed
+using this map.
+
+For grasses, the results (Fig.~ 5a) shows that the Grasslands map
+produced the best results for almost all years. In agreement with other
+studies conducted in Bavaria also demonstrated the impact of Grasslands
+on pollen concentrations (Jung et~ al., 2022). For grasses, we
+demonstrate that a higher spatial resolution does not improve the
+forecast results (Fig.~ 5c), contrary to our expectation and to the
+findings of other studies (Frisk et~al., 2022; McInnes et~al., 2017;
+Tagliaferro et~al., 2024). While high resolution preserves many useful
+details, most models are less capable of predicting them. Therefore, an
+optimal resolution that balances the costs and benefits of increasing
+resolution is required (Costanza \& Maxwell, 1994). Conversely, using a
+coarse land cover only can lead to larger errors and the mislocation of
+peaks, as demonstrated in other studies (Kurganskiy et~al., 2020;
+Tagliaferro et~al., 2024; Zhu et~al., 2024). Based on these results and
+the literature, we selected the map with a 1 × 1~km resolution for our
+area, which was also more eficient in terms of computing time.
+
+\subsection{4.3  Phenology}\label{phenology-1}
+
+\subsection{4.3.1 Pollen emission}\label{pollen-emission}
+
+Two parameters were tested: the first was pollen amount emission and the
+second was the pollen flowering timing for birch and grasses. In the
+case of pollen emission for birch, the model tended to overestimate (see
+Fig.~4 d and Table~S3), so we reduced emission for each year. There was
+a tendency of a bi-annual rhythm of pollen production. Similar biannual
+patterns were reported for arboreal species, which are afected by the
+tree's physiological balance with previous year environmental conditions
+(Latorre, 1999; Nilsson \& Persson, 1981; Rodríguez-Rajo et~al., 2004).
+We know from longer observation periods using manual pollen traps that
+this bi-annual rhythm is not stable in the southern Germany (see
+pollenscience.eu, accessed October 2025). In other words, it cannot be
+periodically established as a timeseries cycle.
+
+In the case of grasses, unlike to birch, the model underestimated the
+emitted pollen. In this case, each year has its own characteristics:
+some years required a significant increase in pollen emission (up to
+16-fold), while other required only a moderate increase (11-fold) or a
+small increase (2.5-fold) (see Fig.~ 5f). This variation in the grasses
+pollen emission may be due to diferent factors, such as management
+practices at each station (Jung et~ al., 2022).
+
+For birch and grass pollen a bi-annual rhythm in pollen emission
+released by the trees or grasses in an area was documented (Smith et~
+al., 2009). This pattern can be observed for birch in our stations
+between 2021 to 2025 (see Fig.~4d). Unfortunately, we cannot adjust for
+this, as this rhythm appears to be consistent in Scandinavian countries,
+but not in Central Europe.
+
+Additionally, a general validation was conducted to evaluate the
+remaining deviation between the model predictions and the observations.
+A bias factor was calculated to quantify this, enabling the
+identification of stations where the model was still systematically
+over- or underestimating the observed values (see Fig.~6). The bias
+might be due to unexplained biological variability, not accounted for by
+the vegetation maps. For instance, when the vegetation changes over time
+but the new maps are not available yet. The results showed that, even
+after adjusting the pollen emission specific for each location, 50\% of
+stations were still over- or underestimating. It appears that more
+factors afect the pollen emission in a single year. This means that the
+pre-set value for pollen emission to be released in an upcoming year is
+not suficiently accurate, and we have to use an average value over the
+years. We think that enabling SILAM to work with a dynamic pollen
+emission map (predicting the variability between locations per year)
+could increase the accuracy of the predictions. For instance, one
+station is always higher in pollen emission compared to another station
+(then use a bias factor), but both stations could be higher in pollen
+emission next year (use a SPIn prediction). However, our proposal would
+imply changing the source code of the model, which was out of the scope
+of this paper as we focused on adapting the available SILAM model to
+local conditions.
+
+\subsection{4.3.2 Timing flowering}\label{timing-flowering}
+
+In the case of birch flowering, the prediction was too earlier compared
+to the observations in most of the years. The results showed that the
+temperature sum required for the start and end of the flowering season
+was around \(+ 1 0 \mathrm { t o } + 2 0 ^ { \circ } \mathrm { C }\)
+higher than that originally set in the standard SILAM configuration
+(Fig.~ 4e). This could be because to the SILAM model was validated in
+northern countries, where the trees need to hurry up and a lower
+temperature sum is required for flowering than in Central Europe
+(Linkosalo et~ al.,
+
+2010; Sofiev et~al., 2013). The same was reported for other models
+(Boreczek et~al., 2025).
+
+For grasses, the predicted start of the flowering season was too late;
+it had to be set around 10--15 days earlier (see Fig.~5g). Studies
+showed that many plants start flowering earlier in spring than in the
+past, with flowering advancing by 2.5--8.3 days per decade (Menzel
+et~al., 2006; Templ et~al., 2017). The SILAM model was develop over ten
+years ago (Sofiev et~al., 2015). While it may have been accurate at the
+time, due to climate change, it now needs to be adjusted to German
+conditions. After adjusting the timing for each year, the correlation
+improved, in agreement with another study in Belgium (Verstraeten et~
+al., 2021).
+
+\subsection{4.4 Adjusting the model to regional
+conditions}\label{adjusting-the-model-to-regional-conditions}
+
+Once the optimal configuration was established for each year, a single
+configuration was established for both pollen types (birch and grasses).
+The SILAM model that was adjusted to regional conditions showed a better
+correlation for almost all stations and all years compared with the
+standard SILAM configuration did (Fig.~7a and c). The improvement for
+birch was between 0.6 and 0.8 on the correlation, meaning that the
+adjustments made to the model were efective. For grasses the correlation
+was also improved after adjustment to local conditions, but only around
+0.4 and 0.6, which is lower than for birch pollen. This could be due to
+the management of grasses that afects the pollen collected; frequent
+cutting or grazing for example could suppress pollen emission (Jung
+et~al., 2022). We are also validating the model against the automatic
+pollen monitors. It is well known that the location of the pollen
+monitor afects the results, with lower pollen counts being found in
+urban areas where high local movements significantly reduces emissions
+(Jetschni \& Jochner-Oette, 2021).
+
+For pollen emission (represented as the slope in Fig.~ 7b and d), an
+improvement after local adjustment can be observed, but it is still not
+as accurate as expected. This may be because we are using an average of
+pollen emission calculated over several years. While this adjusts the
+model to regional conditions, the model is still unable to account for
+these variations between years (i.e.~uses a fixed value for all years).
+To further improve the emission parameter, we need to adjust it before
+each pollen season, as is done for birch in some other countries in the
+north (Ritenberga et~ al., 2018). However, this published method cannot
+be directly applied to Central Europe, as the bi-annual rhythm contrary
+to Scandinavian countries only seldom occurs. This situation is most
+complex in the case of grasses, as this family comprises annual,
+biennial and perennial species (Hodkinson, 2018), unlike birch plants,
+which are strictly perennial and the pollen emission depend on
+conditions in the previous year (Ritenberga et~al., 2018).
+
+\subsection{5 Conclusions}\label{conclusions}
+
+The numerical pollen forecast model developed for European conditions
+can be optimized by adapting it to regional conditions. We adapted the
+SILAM forecast to regional conditions, thereby improving the correlation
+(r) between measured pollen concentrations and predicted pollen
+concentrations from eleven monitoring stations in Germany by about 38\%
+for birch (from 0.33 ±0.05 to 0.71±0.07) and 18\% for grass (from 0.39 ±
+0.12 to 0.57 ± 0.09).
+
+The most efective parameters used to adapt the forecast to regional
+conditions were the internal configurations, specifically changing the
+grid from rotated to non-rotated longitude-latitude (coordinate system),
+updating the phenological maps, adapting the pollen emission released in
+a year, and the flowering time based on temperature sum for birch. For
+grasses, the same parameters were optimized except the temperature sum.
+In this case a ~phenological~calendar method was optimized.
+
+Although we managed to improve our correlation between observed and
+predicted values for timing, the absolute numbers of pollen in the air
+varied between years. A method for predicting the ``pollen emission
+expected for the coming year'' would further improve our predictions by
+adjusting the emission rate parameter of the model. Additionally,
+applying the 4D-Var data assimilation technique, where actual pollen
+concentrations are automatically assimilated into the SILAM model, could
+further improve the forecast. Nevertheless, our adaptations to regional
+conditions already greatly improved predictions.
+
+Acknowledgements We thank Bayerisches Landesamt für Gesundheit und
+Lebensmittelsicherheit (LGL), Munich,
+
+Germany for coordinating ePIN and coordinating the availability of the
+pollen data.
+
+Author Contribution M.S.S. Conceptualization, Data curation, Formal
+analysis, Investigation, Methodology, Software, Validation,
+Visualization, Writing--original draft. K.M. Conceptualization, Data
+curation, Formal analysis, Investigation, Methodology, Software,
+Validation, Visualization, Writing--review \& editing. J.R.
+Conceptualization, Data curation, Formal analysis, Methodology,
+Software, Visualization, Writing--review \& editing. R.K. Data curation,
+Formal analysis, Investigation, Methodology, Software, Writing--review
+\& editing. A.U. Data curation, Formal analysis, Investigation,
+Methodology, Software, Writing--review \& editing. A.S. Data curation,
+Investigation, Software, Writing--review \& editing. J.P.
+Conceptualization, Data curation, Formal analysis, Methodology,
+Software, Writing--review \& editing. S.D. Data curation,
+Writing--review \& editing. J.C.S. Data curation, Writing-- review \&
+editing. R.G. Data curation, Investigation, Software, Writing--review \&
+editing. I.W. Conceptualization, Investigation, Methodology, Project
+administration, Supervision, Writing--review \& editing. C.S.W. Formal
+analysis, Investigation, Methodology, Project administration,
+Supervision, Writing-- review \& editing. J.B. Conceptualization, Data
+curation, Formal analysis, Funding acquisition, Investigation,
+Methodology, Project administration, Resources, Software, Supervision,
+Validation, Visualization, Writing--review \& editing M.S.
+Conceptualization, Data curation, Formal analysis, Investigation,
+Methodology, Software, Validation, Visualization, Writing-- review \&
+editing.
+
+Funding Open Access funding enabled and organized by Projekt DEAL. This
+study was funded by the Bavarian State Ministry of Health and Care
+project „Optimierung von ePIN: Pollenflugvorhersagen und
+Softwareanpassung `` (ePIN-Opt) AP-2411-PN21-14-V3-D22828/2 022 and by
+the Bundesministerium für Forschung, Technologie und Raumfahrt for the
+project POLARISE 03LW0191.
+
+Data Availability No datasets were generated or analysed during the
+current study.
+
+\subsection{Declarations}\label{declarations}
+
+Conflict of interest The authors declare no competing interests.
+
+Open Access This article is licensed under a Creative Commons
+Attribution 4.0 International License, which permits use, sharing,
+adaptation, distribution and reproduction in any medium or format, as
+long as you give appropriate credit to the original author(s) and the
+source, provide a link to the Creative Commons licence, and indicate if
+changes were made. The images or other third party material in this
+article are included in the article's Creative Commons licence, unless
+indicated otherwise in a credit line to the material. If material is not
+included in the article's Creative Commons licence and your intended use
+is not permitted by statutory regulation or exceeds the permitted use,
+you will need to obtain permission directly from the copyright holder.
+To view a copy of this licence, visit
+http://creativecommons.org/licenses/by/4.0/.
+
+\subsection{References}\label{references}
+
+Bailey, M. D., Nychka, D., Sengupta, M., Habte, A., Xie, Y., \&
+Bandyopadhyay, S. (2023). Regridding uncertainty for statistical
+downscaling of solar radiation. Advances in Statistical Climatology,
+Meteorology and Oceanography, 9, 103--120. https://doi.org/10.5194/
+ascmo-9-103-2023
+
+Beck, P., Caudullo, G., de Rigo, D., Tinner, W., 2016. Betula pendula,
+Betula pubescens and other birches in Europe: distribution, habitat,
+usage and threats.
+
+Biedermann, T., Winther, L., Till, S. J., Panzner, P., Knulst, A., \&
+Valovirta, E. (2019). Birch pollen allergy in Europe. Allergy, 74,
+1237--1248. https://doi.org/10. 1111/all.13758
+
+Bogawski, P., Grewling, Ł, Dziób, K., Sobieraj, K., Dalc, M.,
+Dylawerska, B., Pupkowski, D., Nalej, A., Nowak, M., Szymańska, A.,
+Kostecki, Ł, Nowak, M. M., \& Jackowiak, B. (2019). Lidar-derived tree
+crown parameters: Are they new variables explaining local birch (Betula
+sp.) pollen concentrations? Forests, 10, 1154. https://doi.org/
+10.3390/f10121154
+
+Boreczek, J., Werner, M., Kryza, M., Malkiewicz, M., Benedictow, A.,
+Chłopek, K., Dąbrowska-Zapart, K., Grewling, Ł, Lipiec, A., Kalinowska,
+E., Rapiejko, J., Majkowska-Wojciechowska, B., Myszkowska, D.,
+Piotrowska-Weryszko, K., Puc, M., Siergiejko, G., Rapiejko, A.,
+Valdebenito, A., Weryszko-Chmielewska, E., \& Ziemianin, M. (2025).
+Modelling of airborne birch pollen over Central Europe -- model
+evaluation and sensitivity analysis. Science of the Total Environment,
+990, 179873. https://doi.org/10.1016/j.scitotenv.2025.179873
+
+Copernicus Land Monitoring Service. (2025). Corine Land Cover. 2018.
+European Environment Agency (EEA): European Union.
+
+Copernicus Land Monitoring Service. (2025). Grassland. 2018. European
+Environment Agency (EEA): European Union.
+
+Costanza, R., \& Maxwell, T. (1994). Resolution and predictability: An
+approach to the scaling problem. Landscape Ecology, 9, 47--57.
+https://doi.org/10.1007/BF00135078
+
+Dahl, Å., \& Strandhede, S.-O. (1996). Predicting the intensity of the
+birch pollen season. Aerobiologia, 12, 97--106.
+https://doi.org/10.1007/BF02446601
+
+Frisk, C. A., Apangu, G. P., Petch, G. M., Adams-Groom, B., \& Skjøth,
+C. A. (2022). Atmospheric transport reveals grass pollen dispersion
+distances. Science of the Total Environment, 814, 152806.
+https://doi.org/10.1016/j. scitotenv.2021.152806
+
+García-Mozo, H. (2017). Poaceae pollen as the leading aeroallergen
+worldwide: A review. Allergy, 72, 1849--1858.
+https://doi.org/10.1111/all.13210
+
+Grass Phylogeny Working Group, Barker, N. P., Clark, L. G., Davis, J.
+I., Duvall, M. R., Guala, G. F., Hsiao, C., Kellogg, E. A., \& Linder,
+H. P. (2001). Phylogeny and subfamilial classification of the grasses
+(Poaceae). Annals
+
+of the Missouri Botanical Garden, 88, 373. https://doi.
+org/10.2307/3298585
+
+Hájková, L., Kožnarová, V., Možný, M., \& Bartošová, L. (2020).
+Influence of climate change on flowering season of birch in the Czech
+Republic. International Journal of Biometeorology, 64, 791--801.
+https://doi.org/10.1007 s00484-020-01869-1
+
+Hijmans, R. (2025). terra: Spatial Data Analysis. R package version, 1,
+8--62.
+
+Hjort, J., Hugg, T. T., Antikainen, H., Rusanen, J., Sofiev, M.,
+Kukkonen, J., Jaakkola, M. S., \& Jaakkola, J. J. K. (2016). Fine-scale
+exposure to allergenic pollen in the urban environment: Evaluation of
+land use regression approach. Environmental Health Perspectives, 124,
+619--626. https:/ doi.org/10.1289/ehp.1509761
+
+Hodkinson, T., 2018. Evolution and Taxonomy of the Grasses (Poaceae): A
+model family for the study of species-rich groups. pp.~1--39.
+https://doi.org/10.1002/9781119312 994.apr0622
+
+Jaeger, S. (2008). Exposure to grass pollen in Europe. Clinical \&
+Experimental Allergy Reviews, 8, 2--6. https://doi.org
+10.1111/j.1472-9733.2008.00125.x
+
+Jetschni, J., \& Jochner-Oette, S. (2021). Spatial and temporal
+variations of airborne Poaceae pollen along an urbanization gradient
+assessed by diferent types of pollen traps. Atmosphere, 12, 974.
+https://doi.org/10.3390/atmos12080 974
+
+Jung, S., Yuan, Y., Stange Del Carpio, M., Pawlik, T., Hartmann, S.,
+Estrella, N., Oteros, J., Traidl-Hofmann, C., Damialis, A., Buters, J.,
+\& Menzel, A. (2022). Impact of local grasslands on wild grass pollen
+emission in Bavaria, Germany. Land, 11, 306.
+https://doi.org/10.3390/land1 1020306
+
+Katz, D. S. W., \& Batterman, S. A. (2019). Allergenic pollen production
+across a large city for common ragweed (Ambrosia artemisiifolia).
+Landscape and Urban Planning, 190, 103615.
+https://doi.org/10.1016/j.landurbplan. 2019.103615
+
+Kurganskiy, A., Skjøth, C. A., Baklanov, A., Sofiev, M., Saarto, A.,
+Severova, E., Smyshlyaev, S., \& Kaas, E. (2020). Incorporation of
+pollen data in source maps is vital for pollen dispersion models.
+Atmospheric Chemistry and Physics, 20, 2099--2121.
+https://doi.org/10.5194 acp-20-2099-2020
+
+Latorre, F. (1999). Diferences between airborne pollen and flowering
+phenology of urban trees with reference to production, dispersal and
+interannual climate variability. Aerobiologia, 15, 131--141.
+https://doi.org/10.1023/A:10075 23316024
+
+Linkosalo, T., Ranta, H., Oksanen, A., Siljamo, P., Luomajoki, A.,
+Kukkonen, J., \& Sofiev, M. (2010). A double-threshold temperature sum
+model for predicting the flowering duration and relative intensity of
+Betula pendula and B. pubescens. Agricultural and Forest Meteorology,
+150, 1579--1584. https://doi.org/10.1016/j.agrformet.2010.08. 007
+
+McInnes, R. N., Hemming, D., Burgess, P., Lyndsay, D., Osborne, N. J.,
+Skjøth, C. A., Thomas, S., \& Vardoulakis, S. (2017). Mapping allergenic
+pollen vegetation in UK to study environmental exposure and human
+health. Science
+
+of the Total Environment, 599, 483--499. https://doi.org/
+10.1016/j.scitotenv.2017.04.136
+
+Menzel, A., Sparks, T. H., Estrella, N., Koch, E., Aasa, A., Ahas, R.,
+Alm-Kübler, K., Bissolli, P., Braslavská, O., Briede, A., Chmielewski,
+F. M., Crepinsek, Z., Curnel, Y., Dahl, Å., Defila, C., Donnelly, A.,
+Filella, Y., Jatczak, K., Måge, F., \ldots{} Zust, A. (2006). European
+phenological response to climate change matches the warming pattern.
+Global Change Biology, 12, 1969--1976. https://doi.org/
+10.1111/i.1365-2486.2006.01193.x
+
+Monfreda, C., Ramankutty, N., \& Foley, J. A. (2008). Farming the
+planet: 2. Geographic distribution of crop areas, yields, physiological
+types, and net primary production in the year 2000. Global
+Biogeochemical Cycles. https://doi. org/10.1029/2007GB002947
+
+Nievinski, F. G., \& Santos, M. C. (2007). An analysis of errors
+introduced by the use of transformation grids. In P. Tregoning \& C.
+Rizos (Eds.), Dynamic planet: Monitoring and understanding a dynamic
+planet with geodetic and oceanographic tools IAG symposium Cairns,
+Australia 22--26 August, 2005 (pp.~677--684). Springer. https://doi.
+org/10.1007/978-3-540-49350-1\_98
+
+Nilsson, S., \& Persson, S. (1981). Tree pollen spectra in the Stockholm
+region (Sweden), 1973--1980. Grana, 20, 179-- 182.
+https://doi.org/10.1080/00173138109427661
+
+Oteros, J., Pusch, G., Weichenmeier, I., Heimann, U., Möller, R.,
+Röseler, S., Traidl-Hofmann, C., Schmidt-Weber, C., \& Buters, J. T. M.
+(2015). Automatic and online pollen monitoring. International Archives
+of Allergy and Immunology, 167, 158--166.
+https://doi.org/10.1159/000436968
+
+Oteros, J., Sofiev, M., Smith, M., Clot, B., Damialis, A., Prank, M.,
+Werchan, M., Wachter, R., Weber, A., Kutzora, S., Heinze, S., Herr, C.
+E. W., Menzel, A., Bergmann, K.-C., Traidl-Hofmann, C., Schmidt-Weber,
+C. B., \& Buters, J. T. M. (2019). Building an automatic pollen
+monitoring network (ePIN): Selection of optimal sites by clustering
+pollen stations. Science of the Total Environment, 688, 1263--1274.
+https://doi.org/10.1016/j.scitotenv.2019.06. 131
+
+Oteros, J., Weber, A., Kutzora, S., Rojo, J., Heinze, S., Herr, C.,
+Gebauer, R., Schmidt-Weber, C. B., \& Buters, J. T. M. (2020). An
+operational robotic pollen monitoring network based on automatic image
+recognition. Environmental Research, 191, 110031.
+https://doi.org/10.1016/j.envres. 2020.110031
+
+Picornell, A., Buters, J., Rojo, J., Traidl-Hofmann, C., Damialis, A.,
+Menzel, A., Bergmann, K. C., Werchan, M., Schmidt-Weber, C., \& Oteros,
+J. (2019). Predicting the start, peak and end of the Betula pollen
+season in Bavaria, Germany. Science of the Total Environment, 690,
+1299-- 1309. https://doi.org/10.1016/j.scitotenv.2019.06.485
+
+R Core Team, 2021. The R Project for Statistical Computing.
+
+Rauscher, S. A., Coppola, E., Piani, C., \& Giorgi, F. (2010).
+Resolution efects on regional climate model simulations of seasonal
+precipitation over Europe. Climate Dynamics, 35, 685--711.
+https://doi.org/10.1007/s00382-009-0607-7
+
+Ravindra, K., Goyal, A., \& Mor, S. (2022). Pollen allergy: Developing
+multi-sectorial strategies for its prevention and control in lower and
+middle-income countries. International Journal of Hygiene and
+Environmental Health, 242, 113951.
+https://doi.org/10.1016/j.ijheh.2022.113951
+
+Ritenberga, O., Sofiev, M., Siljamo, P., Saarto, A., Dahl, A., Ekebom,
+A., Sauliene, I., Shalaboda, V., Severova, E., Hoebeke, L., \& Ramfjord,
+H. (2018). A statistical mode for predicting the inter-annual
+variability of birch pollen abundance in Northern and North-Eastern
+Europe. Science of the Total Environment, 615, 228--239. https:/
+doi.org/10.1016/j.scitotenv.2017.09.061
+
+Rodríguez-Rajo, F. J., Iglesias, I., \& Jato, V. (2004). Allergenic
+airborne pollen monitoring of Vigo (NW Spain) in 1995--2001. Grana, 43,
+164--173. https://doi.org/10. 1080/00173130410020783
+
+Rojo, J., Oteros, J., Picornell, A., Maya-Manzano, J. M., Damialis, A.,
+Zink, K., Werchan, M., Werchan, B., Smith, M., Menzel, A., Timpf, S.,
+Traidl-Hofmann, C., Bergmann, K.-C., Schmidt-Weber, C. B., \& Buters, J.
+(2021). Efects of future climate change on birch abundance and their
+pollen load. Global Change Biology, 27, 5934--5949.
+https://doi.org/10.1111/gcb.15824
+
+Rojo, J., Rivero, R., Romero-Morte, J., Fernández-González, F., \&
+Pérez-Badia, R. (2017). Modeling pollen time series using seasonal-trend
+decomposition procedure based on LOESS smoothing. International Journal
+of Biometeorology, 61, 335--348. https://doi.org/10.1007/
+s00484-016-1215-y
+
+Romero-Morte, J., Rojo, J., Rivero, R., Fernández-González, F., \&
+Pérez-Badia, R. (2018). Standardised index for measuring atmospheric
+grass-pollen emission. Science of the Total Environment, 612, 180--191.
+https://doi.org 10.1016/i.scitotenv.2017.08.139
+
+San-Miguel-Ayanz, J., De Rigo, D., Caudullo, G., Houston Durrant, T., \&
+Mauri, A. (2016). European atlas of forest tree species. Of. EU.
+
+Scheifinger, H., Belmonte, J., Buters, J., Celenk, S., Damialis, A.,
+Dechamp, C., García-Mozo, H., Gehrig, R., Grewling, L., Halley, J. M.,
+Hogda, K.-A., Jäger, S., Karatzas, K., Karlsen, S.-R., Koch, E.,
+Pauling, A., Peel, R., Sikoparija, B., Smith, M., \ldots{} de Weger, L.
+A. (2013). Monitoring, modelling and forecasting of the pollen season.
+In M. Sofiev \& K.-C. Bergmann (Eds.), Allergenic pollen: A review of
+the production, release, distribution and health impacts (pp.~71--126).
+Springer Netherlands. https://doi.org/10.1007/978-94-007-4881-1\_4
+
+Siljamo, P., Sofiev, M., Filatova, E., Grewling, Ł, Jaeger, S., Khoreva,
+E., Linkosalo, T., Jimenez, S., Ranta, H., Rantio-Lehtimäki, A.,
+Svetlov, A., Šukiene, L., Yakovleva, E., \& Kukkonen, J. (2012). A
+numerical model of birch pollen emission and dispersion in the
+atmosphere. Model evaluation and sensitivity analysis. International
+journal of biometeorology. https://doi.org/10.1007/ s00484-012-0539-5
+
+Smith, M., Emberlin, J., Stach, A., Rantio-Lehtimäki, A., Caulton, E.,
+Thibaudon, M., Sindt, C., Jäger, S., Gehrig, R., Frenguelli, G., Jato,
+V., Rajo, F. J. R., Alcázar, P., \& Galán, C. (2009). Influence of the
+North Atlantic Oscillation on grass pollen counts in Europe.
+Aerobiologia, 25, 321--332. https://doi.org/10.1007/ s10453-009-9136-4
+
+Sofiev, M. (2002). Extended resistance analogy for construction of the
+vertical difusion scheme for dispersion models. Journal of Geophysical
+Research: Atmospheres, 107,
+
+ACH 10-1-ACH 10-8. https://doi.org/10.1029/2001J D001233
+
+Sofiev, M., Genikhovich, E., Keronen, P., \& Vesala, T. (2010).
+Diagnosing the surface layer parameters for dispersion models within the
+meteorological-to-dispersion modeling interface. Journal of Applied
+Meteorology and Climatology, 49, 221--233.
+https://doi.org/10.1175/2009JAMC22 10.1
+
+Sofiev, M., Palamarchuk, J., Kouznetsov, R., Abramidze, T., Adams-Groom,
+B., Antunes, C. M., Ariño, A. H., Bastl, M., Belmonte, J., Berger, U.
+E., Bonini, M., Brufaerts, N., Buters, J., Cariñanos, P., Celenk, S.,
+Ceriotti, V., Charalampopoulos, A., Clewlow, Y., Clot, B., \ldots{}
+Karppinen, A. (2024). European pollen reanalysis, 1980--2022, for alder,
+birch, and olive. Scientific Data, 11, 1082.
+https://doi.org/10.1038/s41597-024-03686-2
+
+Sofiev, M., Siljamo, P., Ranta, H., Linkosalo, T., Jaeger, S.,
+Rasmussen, A., Rantio-Lehtimaki, A., Severova, E., \& Kukkonen, J.
+(2013). A numerical model of birch pollen emission and dispersion in the
+atmosphere. Description of the emission module. International Journal of
+Biometeorology, 57, 45--58. https://doi.org/10.1007/ s00484-012-0532-z
+
+Sofiev, M., Siljamo, P., Ranta, H., \& Rantio-Lehtimäki, A. (2006).
+Towards numerical forecasting of long-range air transport of birch
+pollen: Theoretical considerations and a feasibility study.
+International Journal of Biometeorology, 50, 392--402.
+https://doi.org/10.1007/s00484-006-0027-x
+
+Sofiev, M., Vira, J., Kouznetsov, R., Prank, M., Soares, J., \&
+Genikhovich, E. (2015). Construction of the SILAM Eulerian atmospheric
+dispersion model based on the advection algorithm of Michael Galperin.
+Geoscientific Model Development, 8, 3497--3522. https://doi.org/10.5194/
+gmd-8-3497-2015
+
+Soreng, R. J., Peterson, P. M., Zuloaga, F. O., Romaschenko, K., Clark,
+L. G., Teisher, J. K., Gillespie, L. J., Barberá, P., Welker, C. A. D.,
+Kellogg, E. A., Li, D.-Z., \& Davidse, G. (2022). A worldwide
+phylogenetic classification of the Poaceae (Gramineae) III: An update.
+Journal of Systematics and Evolution, 60, 476--521.
+https://doi.org/10.1111/ jse.12847
+
+Tagliaferro, S., Adani, M., Pepe, N., Briganti, G., D'Isidoro, M.,
+Bonini, M., Piersanti, A., Finardi, S., Marchetti, P., Domenichini, F.,
+Mircea, M., Villani, M. G., Marcon, A., \& Silibello, C. (2024). The
+impact of the spatial resolution of vegetation cover on the prediction
+of airborne pollen concentrations over northern Italy. Agricultural and
+Forest
+
+Meteorology, 355, 110153. https://doi.org/10.1016/j.agrfo
+rmet.2024.110153
+
+Templ, B., Templ, M., Filzmoser, P., Lehoczky, A., Bakšienè, E., Fleck,
+S., Gregow, H., Hodzic, S., Kalvane, G., Kubin, E., Palm, V.,
+Romanovskaja, D., Vucˇetic´, V., žust, A., Czúcz, B., NS-Pheno Team.
+(2017). Phenological patterns of flowering across biogeographical
+regions of Europe. International Journal of Biometeorology, 61,
+1347--1358. https://doi.org/10.1007/s00484-017-1312-6
+
+Verstraeten, W. W., Kouznetsov, R., Hoebeke, L., Brufaerts, N., Sofiev,
+M., \& Delcloo, A. W. (2021). Modelling grass pollen levels in Belgium.
+Science of the Total Environment, 753, 141903.
+https://doi.org/10.1016/j.scitotenv. 2020.141903
+
+Virtanen, P., Gommers, R., Oliphant, T. E., Haberland, M., Reddy, T.,
+Cournapeau, D., Burovski, E., Peterson, P., Weckesser, W., Bright, J.,
+van der Walt, S. J., Brett, M., Wilson, J., Millman, K. J., Mayorov, N.,
+Nelson, A. R. J., Jones, E., Kern, R., Larson, E., \ldots{} van
+Mulbregt, P. (2020). SciPy 1.0: Fundamental algorithms for scientific
+computing in Python. Nature Methods, 17, 261--272.
+https://doi.org/10.1038/s41592-019-0686-2
+
+Zhang, Y., \& Steiner, A. L. (2022). Projected climatedriven changes in
+pollen emission season length and magnitude over the continental United
+States. Nature Communications, 13, 1234. https://doi.org/10.1038
+s41467-022-28764-0
+
+Zhu, X., Ma, X., Zhang, Z., Liu, Y., Luo, Y., Yan, K., Pei, T., \&
+Huete, A. (2024). Floating in the air: Forecasting allergenic pollen
+concentration for managing urban public health. International Journal of
+Digital Earth, 17, 2306894. https://doi.org/10.1080/17538947.2024.23068
+94
+
+Zink, K., Kaufmann, P., Petitpierre, B., Broennimann, O., Guisan, A.,
+Gentilini, E., \& Rotach, M. W. (2017). Numerical ragweed pollen
+forecasts using diferent source maps: A comparison for France.
+International Journal of Biometeorology, 61, 23--33.
+https://doi.org/10.1007/ s00484-016-1188-x
+
+Publisher's Note Springer Nature remains neutral with regard to
+jurisdictional claims in published maps and institutiona afiliations.
+
+\end{document}

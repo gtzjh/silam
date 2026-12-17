@@ -147,7 +147,8 @@ for scenario in ("valid", "out_of_range", "wrong_boundary"):
         era5_fixture["high_vegetation_cover"][0, 0] = 1.01
     era5_fixture.to_netcdf(case_raw / "arco-physiography.nc")
     result = subprocess.run(
-        [sys.executable, "-B", str(script.relative_to(s)), "--raw", str(case / "raw"), "--root", str(case)],
+        [sys.executable, "-B", str(script.relative_to(s)), "--fixture",
+         "--raw", str(case / "raw"), "--root", str(case)],
         cwd=s,
         capture_output=True,
         text=True,
@@ -252,6 +253,7 @@ for label, static in [
     assert 60_000 <= state.area / 1e6 <= 80_000, label
 
     manifest = json.loads((static / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["synthetic"] == (label == "synthetic"), label
     for name in products:
         assert manifest["outputs"][name]["sha256"] == hashlib.sha256((static / name).read_bytes()).hexdigest(), name
 

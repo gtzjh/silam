@@ -1,10 +1,11 @@
 """Prepare SILAM static meteorology and the official Bavarian state polygon.
 
 Use alkis-verwaltung.zip, C4_distribution_NUS_v2.2.nc and Total_IR.zip in
---raw/physiography. Alternatively provide the official VG250 state layer as
-VG250_LAN.geojson with its source URL, snapshot and SHA256 in
-VG250_LAN.source.json. The default ERA5 source is public ARCO. A regional
-arco-physiography.nc in the same directory can supply a verified offline copy.
+--raw/physiography. For the BKG alternative, supply the official VG250_LAN
+shapefile and its sidecars, with their source URL, date and SHA256 values in
+VG250_LAN.source.json. The ERA5 source is public ARCO. A regional
+arco-physiography.nc in the same directory can supply synthetic test inputs
+when --fixture is enabled.
 """
 
 import argparse
@@ -34,6 +35,7 @@ from shapely.geometry import Point
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--raw", required=True, type=Path)
 parser.add_argument("--root", required=True, type=Path)
+parser.add_argument("--fixture", action="store_true", help="Use synthetic A5 inputs in an isolated root.")
 parser.add_argument(
     "--only",
     choices=["boundary", "era5", "c4", "irrigation"],
@@ -46,7 +48,8 @@ inputs = args.root / "inputs"
 out = inputs / "static"
 selected = {args.only} if args.only else {"boundary", "era5", "c4", "irrigation"}
 bvv = raw / "alkis-verwaltung.zip"
-bkg = raw / "VG250_LAN.geojson"
+bkg = raw / "VG250_LAN.shp"
+bkg_components = [bkg.with_suffix(suffix) for suffix in (".shp", ".shx", ".dbf", ".prj", ".cpg")]
 bkg_receipt = raw / "VG250_LAN.source.json"
 era5 = raw / "arco-physiography.nc"
 c4_path = raw / "C4_distribution_NUS_v2.2.nc"
@@ -58,7 +61,9 @@ c4_url = "https://doi.org/10.5281/zenodo.10516423"
 irrigation_url = "https://doi.org/10.5281/zenodo.15569388"
 required = []
 if "boundary" in selected:
-    required.extend([bvv] if bvv.exists() or not bkg.exists() else [bkg, bkg_receipt])
+    required.extend([bvv] if bvv.exists() or not bkg.exists() else [*bkg_components, bkg_receipt])
+if "era5" in selected and args.fixture:
+    required.append(era5)
 if "c4" in selected:
     required.append(c4_path)
 if "irrigation" in selected:
@@ -66,6 +71,15 @@ if "irrigation" in selected:
 missing = [str(path) for path in required if not path.is_file()]
 if missing:
     raise SystemExit(f"Missing verified source files: {', '.join(missing)}")
+if not args.fixture:
+    for name, digest in [
+        (c4_path, "1716c1c19b3b4071f44acf9675fa3257"),
+        (irrigation_path, "211e49a8b155a64b36f11323c008bd40"),
+    ]:
+        if name in required:
+            with name.open("rb") as stream:
+                if hashlib.file_digest(stream, "md5").hexdigest() != digest:
+                    raise SystemExit(f"{name.name} does not match the published Zenodo MD5 {digest}")
 
 lat = np.arange(46.5, 51.75, 0.25)
 lon = np.arange(8.0, 15.25, 0.25)
@@ -113,24 +127,34 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
             }
         else:
             receipt = json.loads(bkg_receipt.read_text(encoding="utf-8"))
-            if receipt.get("sha256") != boundary_hash or not receipt.get("url") or not receipt.get("snapshot"):
-                raise SystemExit("Bayern VG250 receipt needs a matching SHA256, source URL and snapshot")
+            if not receipt.get("url") or not receipt.get("archive_url") or not receipt.get("snapshot"):
+                raise SystemExit("Bayern VG250 receipt needs source and archive URLs and a snapshot date")
+            for component in bkg_components:
+                with component.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if receipt.get("sha256", {}).get(component.name) != digest:
+                    raise SystemExit(f"Bayern VG250 receipt does not match {component.name}")
             records = gpd.read_file(bkg)
-            if not {"ADE", "GF", "RS", "GEN"} <= set(records.columns):
+            if not {"ADE", "GF", "BSG", "ARS", "GEN"} <= set(records.columns):
                 raise SystemExit(f"Bayern VG250 is missing state-level attributes: {records.columns.tolist()}")
             bavaria = records[
-                (records["ADE"] == 2) & (records["GF"] == 4)
-                & records["RS"].astype(str).eq("09") & records["GEN"].eq("Bayern")
+                (records["ADE"] == 2) & (records["GF"] == 4) & (records["BSG"] == 1)
+                & records["ARS"].astype(str).eq("09") & records["GEN"].eq("Bayern")
             ]
             source_details["boundary"] = {
                 "path": boundary_path.name,
-                "sha256": boundary_hash,
+                "sha256": receipt["sha256"],
                 "source": receipt["url"],
+                "archive_url": receipt["archive_url"],
                 "publisher": "GeoBasis-DE / Bundesamt für Kartographie und Geodäsie",
-                "license": "dl-de/by-2-0",
+                "license": "https://www.govdata.de/dl-de/by-2-0",
+                "attribution": "© GeoBasis-DE / BKG 2021 (Daten verändert)",
                 "product": bkg_url,
                 "source_layer": "VG250_LAN",
                 "snapshot": receipt["snapshot"],
+                "scale": "1:250,000",
+                "feature_filter": "ADE=2, GF=4, BSG=1, ARS=09, GEN=Bayern",
+                "excluded_special_water_area": "Bayern (Bodensee), GF=1, BSG=9",
             }
 
         if len(bavaria) != 1 or bavaria.crs is None:
@@ -138,7 +162,21 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
         original = bavaria.geometry.iloc[0]
         if original is None or original.is_empty or original.geom_type not in {"Polygon", "MultiPolygon"}:
             raise SystemExit("Bayern state source is missing a polygon")
-        projected = bavaria.to_crs(3035).geometry.iloc[0]
+        source_validity = shapely.is_valid_reason(original)
+        before = bavaria.to_crs(3035).geometry.iloc[0]
+        projected = before
+        if not original.is_valid or not before.is_valid:
+            rebuilt = shapely.make_valid(original, method="linework")
+            parts = shapely.get_parts(shapely.get_parts(rebuilt))
+            polygons = [part for part in parts if part.geom_type == "Polygon" and part.area > 0]
+            repaired = shapely.union_all(polygons)
+            if repaired.is_empty:
+                raise SystemExit(f"Bayern topology repair found no positive-area polygon: {source_validity}")
+            projected = gpd.GeoSeries([repaired], crs=bavaria.crs).to_crs(3035).iloc[0]
+            if abs(projected.area - before.area) > max(1, 1e-9 * before.area):
+                raise SystemExit(
+                    f"Bayern topology repair changed area by {projected.area - before.area:.6f} m²"
+                )
         if not projected.is_valid:
             raise SystemExit(f"Bayern state polygon is invalid: {shapely.is_valid_reason(projected)}")
         equal_area = Transformer.from_crs(4326, 3035, always_xy=True)
@@ -148,10 +186,23 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
         if not projected.contains(munich) or projected.covers(leipzig) or not 60_000 <= area_km2 <= 80_000:
             raise SystemExit(f"Bayern state polygon failed Munich, Leipzig or area checks ({area_km2:.3f} km²)")
         boundary_info = source_details["boundary"]
-        boundary_info.update({"state_code": "09", "area_km2": area_km2, "output_crs": "EPSG:3035"})
+        boundary_info.update({
+            "state_code": "09",
+            "area_km2": area_km2,
+            "source_validity": source_validity,
+            "source_area_km2": before.area / 1e6,
+            "repair_area_delta_m2": projected.area - before.area,
+            "repair": "GEOS linework polygon parts" if projected is not before else None,
+            "polygon_parts": shapely.get_num_geometries(projected),
+            "output_crs": "EPSG:3035",
+        })
+        if args.fixture:
+            boundary_info["source"] = "synthetic fixture"
         gpd.GeoDataFrame(
             {"state_code": ["09"], "name": ["Bayern"],
-             "source_sha256": [boundary_hash], "source_url": [boundary_info["source"]]},
+             "source_sha256": [boundary_hash], "source_url": [boundary_info["source"]],
+             "source_date": [boundary_info.get("snapshot", boundary_info.get("feature_update", ""))],
+             "attribution": [boundary_info.get("attribution", boundary_info["publisher"])]},
             geometry=[projected],
             crs=3035,
         ).to_file(stage / "bayern.gpkg", layer="bayern", driver="GPKG", index=False)
@@ -164,10 +215,12 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
             "low_vegetation_cover": ("cvl", 27),
         }
         field_data = {}
-        if era5.is_file():
+        if args.fixture:
             with era5.open("rb") as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
-            source_details["era5"] = {"source": arco_url, "regional_file": era5.name, "sha256": digest}
+            source_details["era5"] = {
+                "source": "synthetic fixture", "regional_file": era5.name, "sha256": digest,
+            }
             with xr.open_dataset(era5) as dataset:
                 for name in era5_fields:
                     if name not in dataset:
@@ -254,6 +307,8 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
                     "reference_time": reference_time.isoformat(),
                     "bytes_read": bytes_read,
                     "sha256": chunk_hashes,
+                    "attribution": "Contains modified Copernicus Climate Change Service Information",
+                    "license": "https://cds.climate.copernicus.eu/licences/licence-to-use-copernicus-products",
                 }
             except (OSError, KeyError, ValueError) as error:
                 raise SystemExit(f"Cannot read the verified public ARCO snapshot: {error}") from error
@@ -370,7 +425,9 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
         averaged = np.divide(summed, valid_area, out=np.full(shape, np.nan), where=valid_area > 0)
         output_fields["c4_frac"] = (2019, averaged, valid_area / total_area)
         source_details["c4_frac"] = {
-            "source": c4_url, "path": c4_path.name, "sha256": digest,
+            "source": "synthetic fixture" if args.fixture else c4_url,
+            "path": c4_path.name, "sha256": digest, "version": "2.2",
+            "license": "CC BY 4.0",
             "year": 2019, "variable": name, "units": units,
             "method": "area-weighted fraction over valid source support",
         }
@@ -436,7 +493,9 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
                 irrigated_fraction[overlap_area == 0] = np.nan
         output_fields["irrigated_area"] = (2020, irrigated_fraction, overlap_area / total_area)
         source_details["irrigated_area"] = {
-            "source": irrigation_url, "path": irrigation_path.name, "sha256": digest,
+            "source": "synthetic fixture" if args.fixture else irrigation_url,
+            "path": irrigation_path.name, "sha256": digest, "version": "2",
+            "license": "CC BY",
             "year": 2020, "member": members[0], "units": "ha per 1 km² source cell",
             "method": "allocated irrigated area divided by the entire weather cell area",
         }
@@ -474,6 +533,7 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
         )
         nc.to_netcdf(stage / f"{name}.nc")
 
+    print(json.dumps({"synthetic": args.fixture, "inputs": source_details}, ensure_ascii=False), flush=True)
     staged_files = sorted(stage.iterdir())
     with (inputs / ".static.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -511,6 +571,7 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
                 with (out / product.name).open("rb") as stream:
                     products[product.name] = {"sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
             manifest = {
+                "synthetic": args.fixture,
                 "grid": {"epsg": 4326, "longitude": lon.tolist(), "latitude": lat.tolist()},
                 "inputs": source_details,
                 "valid_source_coverage": coverage_details,
@@ -527,6 +588,6 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
                 os.link(pending, current_manifest)
             else:
                 published = json.loads(current_manifest.read_text(encoding="utf-8"))
-                for key in ("grid", "inputs", "valid_source_coverage", "outputs"):
+                for key in ("synthetic", "grid", "inputs", "valid_source_coverage", "outputs"):
                     if published.get(key) != manifest[key]:
                         raise SystemExit(f"Existing static manifest disagrees on {key}")

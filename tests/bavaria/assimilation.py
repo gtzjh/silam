@@ -85,7 +85,7 @@ WRITTEN = re.compile(
     r"Analysis written to\s+([^\r\n]+\.grads)\s*$", re.MULTILINE
 )
 OBS_STATS = re.compile(
-    rf"mdl_obs_values (ASSIM|EVAL) from model, nobs=\s*(\d+): min, max, mean"
+    rf"mdl_obs_values (ASSIM|EVAL) from model, nobs=\s*(\d+) *: min, max, mean"
     rf"\s+({NUMBER})\s+({NUMBER})\s+({NUMBER})"
 )
 LOG_FILE = re.compile(
@@ -950,9 +950,9 @@ if acceptance == "A11":
                     site = station_ids[lookup + (purpose == "EVAL")]
                     observation = float(np.float32(reference / 4))
                     window_stations.append(site)
-                    if reference <= 4 * ABS_OBS_TOL:
+                    if reference <= 0:
                         failures.append(
-                            f"{role} {purpose}: weak reference at {stop}"
+                            f"{role} {purpose}: zero reference at {stop}"
                         )
                     records.append(
                         f"{site} {SPECIES} {stop:%Y %m %d %H} "

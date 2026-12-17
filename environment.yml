@@ -1,0 +1,14 @@
+name: silam
+channels:
+  - conda-forge
+dependencies:
+  - pandas
+  - numpy
+  - ruff
+  - python=3.12
+  - mypy
+  - pylint
+  - pre-commit
+  - pip
+  - pip:
+    - semgrep

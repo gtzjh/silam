@@ -364,7 +364,7 @@ water = {142, 143}
 scanned: dict[Path, int] = {}
 pilot_fields: dict[tuple[datetime, int], np.ndarray] = {}
 pilot_temperature: dict[tuple[datetime, int], np.ndarray] = {}
-pilot_samples_at = {start + i * clock_step for i in (1, 12, 24)}
+pilot_samples_at = {start + i * clock_step for i in (0, 1, 11, 12, 23, 24)}
 hybrid_coefficients = np.empty(0, dtype=np.float64)
 pv_hash = None
 L137_COEFFICIENTS = 276
@@ -622,10 +622,8 @@ manifest_path.write_text(
 ctrl, src, rendered_case = rendered[PILOT_YEAR, "EXP1"]
 diagnostic_rows = (
     "2 temperature_2m INSTANT",
-    "2 temperature INSTANT",
+    "2 temperature AS_IS",
     "2 surface_pressure INSTANT",
-    "2 geopotential_surface AS_IS",
-    "2 fraction_of_land AS_IS",
     "2 large_scale_rain_int AVERAGE",
     "2 convective_rain_int AVERAGE",
 )
@@ -640,20 +638,95 @@ meteo_names = {
     "vrt_dep_srf_pr": 134,
     "ls_rain_inten": 142,
     "cnv_rain_inten": 143,
-    "geopot_sfc": 129,
-    "land_fract": 172,
 }
-with (static / "phys.sfc").open("rb") as stream:
+METEO_SPACING = 0.25
+GEOPOTENTIAL = 129
+GEOPOTENTIAL_TO_METRES = 0.102
+RELIEF_LOG_TOLERANCE = 0.001
+STATIC_SHOPPING_PASSES = 2
+meteo_lat = 46.5 + METEO_SPACING * np.arange(mny)
+meteo_lon = 8 + METEO_SPACING * np.arange(mnx)
+static_grib = static / "phys.sfc"
+static_arrays: dict[int, np.ndarray] = {}
+static_contract = {GEOPOTENTIAL: "z", 172: "lsm", 28: "cvh", 27: "cvl"}
+grid_keys = (
+    "Ni",
+    "Nj",
+    "longitudeOfFirstGridPointInDegrees",
+    "longitudeOfLastGridPointInDegrees",
+    "latitudeOfFirstGridPointInDegrees",
+    "latitudeOfLastGridPointInDegrees",
+)
+full_grid = [
+    mnx,
+    mny,
+    meteo_lon[0],
+    meteo_lon[-1],
+    meteo_lat[-1],
+    meteo_lat[0],
+]
+with static_grib.open("rb") as stream:
     while (handle := eccodes.codes_grib_new_from_file(stream)) is not None:
-        try:
-            static_param = eccodes.codes_get(handle, "paramId")
-            pilot_fields[start, static_param] = eccodes.codes_get_values(
-                handle
-            ).reshape(mny, mnx)[::-1]
-        finally:
-            eccodes.codes_release(handle)
-meteo_lat = 46.5 + 0.25 * np.arange(mny)
-meteo_lon = 8 + 0.25 * np.arange(mnx)
+        static_param = eccodes.codes_get(handle, "paramId")
+        static_name = eccodes.codes_get(handle, "shortName")
+        grid_metadata = [eccodes.codes_get(handle, key) for key in grid_keys]
+        grid_values = eccodes.codes_get_values(handle).reshape(mny, mnx)[::-1]
+        eccodes.codes_release(handle)
+        if (
+            static_param in static_arrays
+            or static_contract.get(static_param) != static_name
+        ):
+            message = (
+                f"A9: unexpected or repeated field in static GRIB "
+                f"{static_param}/{static_name}"
+            )
+            raise AssertionError(message)
+        if grid_metadata != full_grid or not np.isfinite(grid_values).all():
+            message = (
+                f"A9: invalid grid or nonfinite values in static {static_name}"
+            )
+            raise AssertionError(message)
+        if static_param != GEOPOTENTIAL and np.any(
+            (grid_values < 0) | (grid_values > 1)
+        ):
+            message = f"A9: {static_name} is not a fraction in [0,1]"
+            raise AssertionError(message)
+        static_arrays[static_param] = grid_values
+if set(static_arrays) != set(static_contract):
+    message = (
+        f"BLOCKED A9: incomplete GRIB physiography {sorted(static_arrays)}"
+    )
+    raise AssertionError(message)
+static_ranges = {
+    static_contract[param]: [float(values.min()), float(values.max())]
+    for param, values in static_arrays.items()
+}
+for name in ("c4_frac", "irrigated_area"):
+    with Dataset(static / f"{name}.nc") as dataset:
+        ratio_field = dataset.variables[name]
+        fractions = np.ma.filled(ratio_field[:], np.nan)
+        if (
+            ratio_field.units != "1"
+            or ratio_field.dimensions != ("time", "lat", "lon")
+            or fractions.shape != (1, mny, mnx)
+        ):
+            message = f"A9: invalid static dimensions or units for {name}"
+            raise AssertionError(message)
+        if not np.isfinite(fractions).all() or np.any(
+            (fractions < 0) | (fractions > 1)
+        ):
+            message = f"A9: {name} is not a finite fraction in [0,1]"
+            raise AssertionError(message)
+        for coordinate, grid_axis in (("lat", meteo_lat), ("lon", meteo_lon)):
+            if not np.allclose(
+                dataset.variables[coordinate][:],
+                grid_axis,
+                atol=COORDINATE_TOLERANCE,
+                rtol=0,
+            ):
+                message = f"A9: wrong static grid axis {coordinate} for {name}"
+                raise AssertionError(message)
+        static_ranges[name] = [float(fractions.min()), float(fractions.max())]
 positions = ((20, 60), (40, 61), (59, 59))
 samples = [(lat[iy], lon[ix]) for iy, ix in positions]
 sample_tolerance = {
@@ -661,50 +734,54 @@ sample_tolerance = {
     134: 30.0,
     142: 0.000003,
     143: 0.000003,
-    129: 80.0,
-    172: 0.04,
 }
-zero_fields = {129, 172}
 substances = re.compile(r"^\s*POLLEN_BIRCH\S* +([^\n]+)$", re.MULTILINE)
 MASS_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
 STAMP_REGEX = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}):(\d+\.\d+)"
-# Choose a wet hour that differs from its preceding hour.
-# The reference is selected within the state, on the model grid.
+# SILAM uses area averaging for precipitation. Its threshold is applied
+# on the meteo grid before the regridding of each hourly intensity.
 rain_probe: dict[datetime, tuple[str, int, int, float]] = {}
+rain_on_model_grid: dict[tuple[datetime, int], np.ndarray] = {}
 if acceptance == "A9":
-    in_state = np.argwhere(state_mask[PILOT_YEAR] >= INTERIOR_FRACTION)
-    points = np.column_stack((lat[in_state[:, 0]], lon[in_state[:, 1]]))
+    west = np.maximum(lon[:, None] - DX / 2, meteo_lon - METEO_SPACING / 2)
+    east = np.minimum(lon[:, None] + DX / 2, meteo_lon + METEO_SPACING / 2)
+    south = np.maximum(lat[:, None] - DY / 2, meteo_lat - METEO_SPACING / 2)
+    north = np.minimum(lat[:, None] + DY / 2, meteo_lat + METEO_SPACING / 2)
+    lon_overlap = (east - west).clip(min=0)
+    lat_overlap = (north - south).clip(min=0)
+    lon_overlap /= lon_overlap.sum(axis=1, keepdims=True)
+    lat_overlap /= lat_overlap.sum(axis=1, keepdims=True)
+    in_state = state_mask[PILOT_YEAR] >= INTERIOR_FRACTION
     search_best = 0.0
     cutoff = 0.1 / clock_step.total_seconds()
-    for stamp, parameter in product(pilot_hours[2:], sorted(water)):
-        accumulated = pilot_fields[stamp, parameter]
-        prior = pilot_fields[stamp - clock_step, parameter]
-        rain_rate = accumulated * 1000 / clock_step.total_seconds()
-        past_rate = prior * 1000 / clock_step.total_seconds()
-        rain_rate = np.where(rain_rate < cutoff, 0, rain_rate)
-        past_rate = np.where(past_rate < cutoff, 0, past_rate)
-        read_at = RegularGridInterpolator((meteo_lat, meteo_lon), rain_rate)
-        prev_at = RegularGridInterpolator((meteo_lat, meteo_lon), past_rate)
-        this_hour = read_at(points)
-        contrast = np.where(
-            this_hour > 0, np.abs(this_hour - prev_at(points)), 0
+    for stamp, parameter in product(pilot_hours[1:], sorted(water)):
+        rates = (
+            pilot_fields[stamp, parameter] * 1000 / clock_step.total_seconds()
         )
-        index = int(contrast.argmax())
-        if contrast[index] > search_best:
-            search_best = contrast[index]
-            iy, ix = map(int, in_state[index])
+        clipped = np.where(rates < cutoff, 0, rates)
+        this_hour = lat_overlap @ clipped @ lon_overlap.T
+        rain_on_model_grid[stamp, parameter] = this_hour
+        if stamp == start:
+            continue
+        last_hour = rain_on_model_grid[stamp - clock_step, parameter]
+        contrast = np.where(
+            in_state & (this_hour > 0), np.abs(this_hour - last_hour), 0
+        )
+        iy, ix = map(int, np.unravel_index(contrast.argmax(), contrast.shape))
+        if contrast[iy, ix] > search_best:
+            search_best = contrast[iy, ix]
             name = (
                 "ls_rain_inten"
                 if parameter == min(water)
                 else "cnv_rain_inten"
             )
-            rain_probe = {stamp: (name, iy, ix, float(this_hour[index]))}
+            rain_probe = {stamp: (name, iy, ix, float(this_hour[iy, ix]))}
 
 source_lines = re.compile(
     rf"POLLEN_BIRCH\S*__src {STAMP_REGEX}\s+({MASS_NUMBER})"
 )
 mass_regex = re.compile(
-    rf"Cloud time: {STAMP_REGEX},[^\n]*\n[^\n]*InAir[^\n]*\n"
+    rf"Cloud time: {STAMP_REGEX}[ \t]*,[^\n]*\n[^\n]*InAir[^\n]*\n"
     r"\s*POLLEN_BIRCH\S* +([^\n]+)"
 )
 expected_count = (stop - start) // clock_step
@@ -901,6 +978,107 @@ for role, meteo in cases.items():
         message = f"{role}: native forward start/end markers missing"
         raise AssertionError(message)
 
+    # The land mask and vegetation fractions are permanent input fields.
+    # Their storage here is evidenced by the model's own shopping lists.
+    static_report = re.search(
+        r"(?s)Setting physiography with the following vars:(.*?)"
+        r"Attempting to cut the vertical size",
+        native_log,
+    )
+    meteo_report = re.search(
+        r"(?s)This MPI subdomain METEOROLOGICAL GRID(.*?)"
+        r"End-of-grid-report",
+        native_log,
+    )
+    relief_maxima = re.findall(
+        rf"Max relief height \[m\] and vertical to be covered are:"
+        rf"[ \t]+({MASS_NUMBER})",
+        native_log,
+    )
+    if (
+        static_report is None
+        or meteo_report is None
+        or len(relief_maxima) != 1
+    ):
+        message = f"BLOCKED {role}: incomplete native physiography evidence"
+        raise AssertionError(message)
+    meteo_domain = re.search(
+        rf"SW-corner \(lon,lat\), number of points x,y:[ \t]*"
+        rf"({MASS_NUMBER})[ \t]+({MASS_NUMBER})[ \t]+(\d+)[ \t]+(\d+)",
+        meteo_report[1],
+    )
+    meteo_spacing = re.search(
+        rf"Grid_distance x and y degrees:[ \t]*({MASS_NUMBER})"
+        rf"[ \t]+({MASS_NUMBER})",
+        meteo_report[1],
+    )
+    # Land fraction, terrain, C4, irrigation and high/low vegetation.
+    required_permanent = {250027, 250020, 250062, 250063, 250051, 250052}
+    shopping_lists = [
+        set(map(int, row.split()))
+        for row in re.findall(
+            r"Q_shop\(1:n_req\)[ \t]+([0-9 \t]+)", static_report[1]
+        )
+    ]
+    if (
+        len(shopping_lists) != STATIC_SHOPPING_PASSES
+        or not required_permanent <= shopping_lists[0]
+        or required_permanent & shopping_lists[1]
+        or not all(
+            f"Storing to supermarket meteo_market singletime: "
+            f"{static / filename}" in static_report[1]
+            for filename in ("phys.sfc", "c4_frac.nc", "irrigated_area.nc")
+        )
+    ):
+        message = f"BLOCKED {role}: incomplete permanent meteorology load"
+        raise AssertionError(message)
+    expected_domain = (8.5, 47.0, 25, 17)
+    if (
+        meteo_domain is None
+        or tuple(map(float, meteo_domain.groups())) != expected_domain
+    ):
+        message = (
+            f"{role}: unexpected native meteorological grid {meteo_report[1]}"
+        )
+        raise AssertionError(message)
+    if meteo_spacing is None or tuple(map(float, meteo_spacing.groups())) != (
+        METEO_SPACING,
+        METEO_SPACING,
+    ):
+        message = (
+            f"{role}: unexpected native meteo grid spacing {meteo_report[1]}"
+        )
+        raise AssertionError(message)
+    sw_lon, sw_lat, mx, my = expected_domain
+    lon_cells = np.isin(meteo_lon, sw_lon + METEO_SPACING * np.arange(mx))
+    lat_cells = np.isin(meteo_lat, sw_lat + METEO_SPACING * np.arange(my))
+    relief = static_arrays[GEOPOTENTIAL][np.ix_(lat_cells, lon_cells)]
+    peak_indices = np.unravel_index(relief.argmax(), relief.shape)
+    peak_y = peak_indices[0]
+    peak_x = peak_indices[1]
+    terrain_reference = float(
+        np.float32(relief[peak_y, peak_x]) * np.float32(GEOPOTENTIAL_TO_METRES)
+    )
+    terrain_actual = float(relief_maxima[0])
+    if abs(terrain_reference - terrain_actual) > RELIEF_LOG_TOLERANCE:
+        message = (
+            f"{role}: model relief max {terrain_actual} m, "
+            f"expected {terrain_reference} m"
+        )
+        raise AssertionError(message)
+    static_evidence = {
+        "grib_and_ratio_ranges": static_ranges,
+        "native_permanent_quantities": sorted(required_permanent),
+        "native_meteo_grid": expected_domain,
+        "native_meteo_spacing_degrees": METEO_SPACING,
+        "terrain_maximum_m": terrain_actual,
+        "terrain_reference_m": terrain_reference,
+        "terrain_reference_lon_lat": [
+            float(meteo_lon[lon_cells][peak_x]),
+            float(meteo_lat[lat_cells][peak_y]),
+        ],
+    }
+
     balances = []
     for marker, endpoint in (("before", start), ("after", stop)):
         segment = native_log.split(
@@ -1071,17 +1249,31 @@ for role, meteo in cases.items():
                     stamp - start
                 ) // clock_step in {1, 12, 24}:
                     model_temperature = nc.variables["temperature"]
+                    if model_temperature.units != "K":
+                        message = "A9: 3-D temperature must be in kelvin"
+                        raise AssertionError(message)
                     half_a = hybrid_coefficients[: L137_COEFFICIENTS // 2]
                     half_b = hybrid_coefficients[L137_COEFFICIENTS // 2 :]
+                    # 3-D AS_IS reads the preceding step's midpoint.
+                    earlier = stamp - clock_step
+                    weight_last = (model_step / 2) / clock_step
+                    weight_now = 1 - weight_last
+                    pressure_at_midpoint = (
+                        weight_last * pilot_fields[earlier, 134]
+                        + weight_now * pilot_fields[stamp, 134]
+                    )
                     pressure_2d = RegularGridInterpolator(
-                        (meteo_lat, meteo_lon), pilot_fields[stamp, 134]
+                        (meteo_lat, meteo_lon), pressure_at_midpoint
                     )(samples)
                     for index, (iy, ix) in enumerate(positions):
                         profile = np.array(
                             [
                                 RegularGridInterpolator(
                                     (meteo_lat, meteo_lon),
-                                    pilot_temperature[stamp, level],
+                                    weight_last
+                                    * pilot_temperature[earlier, level]
+                                    + weight_now
+                                    * pilot_temperature[stamp, level],
                                 )([samples[index]])[0]
                                 for level in range(137, 60, -1)
                             ]
@@ -1103,6 +1295,9 @@ for role, meteo in cases.items():
                         temperature_samples.append(
                             {
                                 "time": stamp.isoformat(),
+                                "reference_time": (
+                                    stamp - model_step / 2
+                                ).isoformat(),
                                 "row": iy,
                                 "column": ix,
                                 "actual": model_t.tolist(),
@@ -1120,26 +1315,29 @@ for role, meteo in cases.items():
 
                     for name, parameter in meteo_names.items():
                         variable = nc.variables[name]
-                        from_time = (
-                            start if parameter in zero_fields else stamp
-                        )
-                        reference_values = pilot_fields[from_time, parameter]
+                        expected_unit = {
+                            167: "K",
+                            134: "Pa",
+                            142: "kg/m2s",
+                            143: "kg/m2s",
+                        }[parameter]
+                        if variable.units != expected_unit:
+                            message = (
+                                f"A9 {name}: expected {expected_unit}, "
+                                f"got {variable.units}"
+                            )
+                            raise AssertionError(message)
                         if parameter in water:
-                            reference_values = (
-                                reference_values
-                                * 1000
-                                / clock_step.total_seconds()
+                            rates = rain_on_model_grid[stamp, parameter]
+                            expected_values = np.array(
+                                [rates[iy, ix] for iy, ix in positions]
                             )
-                            reference_values = np.where(
-                                reference_values
-                                < 0.1 / clock_step.total_seconds(),
-                                0,
-                                reference_values,
+                        else:
+                            regrid = RegularGridInterpolator(
+                                (meteo_lat, meteo_lon),
+                                pilot_fields[stamp, parameter],
                             )
-                        regrid = RegularGridInterpolator(
-                            (meteo_lat, meteo_lon), reference_values
-                        )
-                        expected_values = regrid(samples)
+                            expected_values = regrid(samples)
                         actual = np.array(
                             [variable[frame, iy, ix] for iy, ix in positions]
                         )
@@ -1218,6 +1416,7 @@ for role, meteo in cases.items():
         "flux_differences": differences.tolist(),
         "faces": {key: val.tolist() for key, val in face_numbers.items()},
         "meteorology": meteo_samples,
+        "static_meteorology": static_evidence,
         "meteorology_model_temperature": temperature_samples,
         "peak_downwind": peak_downwind,
     }

@@ -1,23 +1,33 @@
-"""Prepare Bavarian ePIN birch observations and optionally screen against EXP1."""
+"""Prepare Bavarian birch observations and screen them against EXP1."""  # pylint: disable=invalid-name
+# pylint: enable=invalid-name
 
 import argparse
+from collections.abc import Sequence
 import csv
+from datetime import date
+from datetime import datetime
+from datetime import time
+from datetime import timedelta
+from datetime import timezone
 import io
 import math
-from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
+from netCDF4 import Dataset
+from netCDF4 import num2date
 import numpy as np
-from netCDF4 import Dataset, num2date
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--year", required=True, type=int, choices=(2020, 2021))
 parser.add_argument("--raw", required=True, type=Path)
 parser.add_argument("--out", required=True, type=Path)
-parser.add_argument("--reference", type=Path, help="EXP1 hourly NetCDF directory")
+parser.add_argument(
+    "--reference", type=Path, help="EXP1 hourly .nc or .nc4 directory"
+)
 args = parser.parse_args()
 
 year = args.year
@@ -27,224 +37,414 @@ one_day = timedelta(days=1)
 one_hour = timedelta(hours=1)
 first_date = date(year, 3, 10)
 stop_date = date(year, 7, 1)
-dst_date = date(year, 3, 29 if year == 2020 else 28)
-dates = [first_date + index * one_day for index in range((stop_date - first_date).days)]
+dst_date = {2020: date(2020, 3, 29), 2021: date(2021, 3, 28)}[year]
+dates = [
+    first_date + index * one_day
+    for index in range((stop_date - first_date).days)
+]
 holdouts = {"DEBAMB", "DEMIND"}
 candidates = {
-    "DEALTO", "DEBIED", "DEFEUC", "DEGARM", "DEHOF", "DEMARK",
-    "DEMUST", "DEOBER", "DEUFS", "DEVIEC",
+    "DEALTO",
+    "DEBIED",
+    "DEFEUC",
+    "DEGARM",
+    "DEHOF",
+    "DEMARK",
+    "DEMUST",
+    "DEOBER",
+    "DEUFS",
+    "DEVIEC",
 }
 station_ids = sorted(holdouts | candidates)
+GRID_WIDTH = 120
+GRID_HEIGHT = 80
+LOC_METADATA_FIELDS = 2
+PAIR_HOURS = 48
+MIN_PAIRS = 2
+MIN_DAYS = 30
+MIN_POSITIVE_DAYS = 5
+MIN_CORRELATION = 0.3
+TIME_BOUNDS_COLUMNS = 2
+Record = tuple[datetime, datetime, float | None]
+DailyRow = tuple[str, int, date, str, str, float | None, str, str]
+PairRow = tuple[str, int, datetime, datetime, float, str]
+Table = tuple[tuple[str, ...], Sequence[Sequence[object]]]
 
-# SILAM's Fortran REAL projection uses the first grid centre and takes
-# floor of the one-based continuous index before selecting layer one.
+# SILAM floors the one-based, single-precision grid index.
 lon_start = np.float32(8.525)
 lat_start = np.float32(47.025)
 step = np.float32(0.05)
-stations = {}
-with (args.raw / "loc.csv").open(encoding="utf-8-sig", newline="") as file:
-    reader = csv.reader(file)
-    header = next(reader, [])
+stations: dict[str, tuple[str, float, float, str, str, int, int]] = {}
+loc_path = args.raw / "loc.csv"
+with loc_path.open(encoding="utf-8-sig", newline="") as loc_file:
+    location_rows = csv.reader(loc_file)
+    header = next(location_rows, [])
     if header[:4] != ["code", "location", "latitude", "longtitude"]:
-        raise SystemExit(f"{args.raw / 'loc.csv'}: unexpected station column order")
-    for row in reader:
-        if not row or row[0] not in station_ids:
+        message = f"{loc_path}: unexpected station column order"
+        raise SystemExit(message)
+    for station_row in location_rows:
+        if not station_row or station_row[0] not in station_ids:
             continue
-        station = row[0]
+        station = station_row[0]
         try:
-            location, lat, lon = row[1], float(row[2]), float(row[3])
-            source_metadata = tuple(row[4:6])
-            lon_index = math.floor(np.float32(1) + (np.float32(lon) - lon_start) / step)
-            lat_index = math.floor(np.float32(1) + (np.float32(lat) - lat_start) / step)
+            location, lat, lon = (
+                station_row[1],
+                float(station_row[2]),
+                float(station_row[3]),
+            )
+            lon_index = math.floor(
+                np.float32(1) + (np.float32(lon) - lon_start) / step
+            )
+            lat_index = math.floor(
+                np.float32(1) + (np.float32(lat) - lat_start) / step
+            )
         except (IndexError, ValueError, OverflowError) as exc:
-            raise SystemExit(f"{station}: invalid location record ({exc})") from exc
-        if len(source_metadata) != 2 or not (1 <= lon_index < 120 and 1 <= lat_index < 80):
-            raise SystemExit(f"{station}: incomplete metadata or outside SILAM station grid")
-        metadata = (location, lat, lon, *source_metadata, lon_index, lat_index)
+            message = f"{station}: invalid location record ({exc})"
+            raise SystemExit(message) from exc
+        source_metadata = station_row[4:6]
+        if len(source_metadata) != LOC_METADATA_FIELDS or not (
+            1 <= lon_index < GRID_WIDTH and 1 <= lat_index < GRID_HEIGHT
+        ):
+            message = f"{station}: incomplete metadata or outside station grid"
+            raise SystemExit(message)
+        source_column, coverage = source_metadata
+        metadata = (
+            location,
+            lat,
+            lon,
+            source_column,
+            coverage,
+            lon_index,
+            lat_index,
+        )
         if station in stations and stations[station] != metadata:
-            raise SystemExit(f"{station}: conflicting station metadata")
+            message = f"{station}: conflicting station metadata"
+            raise SystemExit(message)
         stations[station] = metadata
-if stations.keys() != set(station_ids):
-    raise SystemExit(f"Missing exact station IDs: {sorted(set(station_ids) - stations.keys())}")
+missing_stations = sorted(set(station_ids) - stations.keys())
+if missing_stations:
+    message = f"Missing exact station IDs: {missing_stations}"
+    raise SystemExit(message)
 
-daily = []
-pairs = []
-day_counts = {}
+daily: list[DailyRow] = []
+pairs: list[PairRow] = []
+day_counts: dict[str, tuple[int, int]] = {}
 with ZipFile(args.raw / "spider_data.zip") as archive:
     archive_members = archive.namelist()
     for station in station_ids:
-        joined = {}
+        joined: dict[date, float | None] = {}
         combined_path = args.raw / "concat_data" / f"{station}.csv"
-        with combined_path.open(encoding="utf-8-sig", newline="") as file:
-            reader = csv.DictReader(file)
-            if not {"date", "Betula"} <= set(reader.fieldnames or []):
-                raise SystemExit(f"{station}: missing date or Betula column in {combined_path}")
-            for row in reader:
+        with combined_path.open(
+            encoding="utf-8-sig", newline=""
+        ) as combined_file:
+            merged_rows = csv.DictReader(combined_file)
+            if not {"date", "Betula"} <= set(merged_rows.fieldnames or []):
+                message = (
+                    f"{station}: missing date or Betula in {combined_path}"
+                )
+                raise SystemExit(message)
+            for merged_row in merged_rows:
+                row_label = f"{station}: invalid merged row"
                 try:
-                    day = date.fromisoformat(row["date"])
-                    if not first_date <= day < stop_date:
-                        continue
-                    text = row["Betula"].strip()
+                    day = date.fromisoformat(merged_row["date"])
+                except (TypeError, ValueError) as exc:
+                    message = f"{row_label} {merged_rows.line_num}"
+                    raise SystemExit(message) from exc
+                if not first_date <= day < stop_date:
+                    continue
+                try:
+                    text = merged_row["Betula"].strip()
                     value = float(text) if text else None
                 except (AttributeError, TypeError, ValueError) as exc:
-                    raise SystemExit(f"{station}: invalid merged row {reader.line_num}") from exc
+                    message = f"{row_label} {merged_rows.line_num}"
+                    raise SystemExit(message) from exc
                 if value is not None and not math.isfinite(value):
-                    raise SystemExit(f"{station} {day}: non-finite merged concentration")
+                    message = f"{station} {day}: non-finite merged value"
+                    raise SystemExit(message)
                 if day in joined and joined[day] != value:
-                    raise SystemExit(f"{station} {day}: conflicting merged concentrations")
+                    message = f"{station} {day}: conflicting merged values"
+                    raise SystemExit(message)
                 joined[day] = value
 
-        records = {}
+        records: dict[date, Record] = {}
         member = f"spider_data/{station}_Betula.csv"
         if archive_members.count(member) != 1:
-            raise SystemExit(f"{station}: expected one archive member named {member}")
+            message = f"{station}: expected one archive member named {member}"
+            raise SystemExit(message)
         with archive.open(member) as data:
-            reader = csv.DictReader(io.TextIOWrapper(data, encoding="utf-8-sig", newline=""))
-            if not {"from", "to", "value"} <= set(reader.fieldnames or []):
-                raise SystemExit(f"{station}: missing from, to or value column in {member}")
-            for row in reader:
+            original_rows = csv.DictReader(
+                io.TextIOWrapper(data, encoding="utf-8-sig", newline="")
+            )
+            if not {"from", "to", "value"} <= set(
+                original_rows.fieldnames or []
+            ):
+                message = f"{station}: missing from, to or value in {member}"
+                raise SystemExit(message)
+            for original_row in original_rows:
+                row_label = f"{station}: invalid original row"
                 try:
-                    start = datetime.fromtimestamp(int(row["from"]), utc)
-                    local = start.astimezone(berlin)
+                    obs_start = datetime.fromtimestamp(
+                        int(original_row["from"]), utc
+                    )
+                    local = obs_start.astimezone(berlin)
                     day = local.date()
-                    if not first_date <= day < stop_date:
-                        continue
-                    end = datetime.fromtimestamp(int(row["to"]), utc)
-                    text = row["value"].strip()
+                except (TypeError, ValueError, OverflowError, OSError) as exc:
+                    message = f"{row_label} {original_rows.line_num}"
+                    raise SystemExit(message) from exc
+                if not first_date <= day < stop_date:
+                    continue
+                try:
+                    obs_end = datetime.fromtimestamp(
+                        int(original_row["to"]), utc
+                    )
+                    text = original_row["value"].strip()
                     value = float(text) if text else None
-                except (AttributeError, TypeError, ValueError, OverflowError, OSError) as exc:
-                    raise SystemExit(f"{station}: invalid original row {reader.line_num}") from exc
-                if local.time() != time() or end - start != one_day:
-                    raise SystemExit(f"{station} {day}: expected a 24-hour record from local midnight")
+                except (
+                    AttributeError,
+                    TypeError,
+                    ValueError,
+                    OverflowError,
+                    OSError,
+                ) as exc:
+                    message = f"{row_label} {original_rows.line_num}"
+                    raise SystemExit(message) from exc
+                if local.time() != time() or obs_end - obs_start != one_day:
+                    message = (
+                        f"{station} {day}: expected 24 hours "
+                        "from local midnight"
+                    )
+                    raise SystemExit(message)
                 if value is not None and not math.isfinite(value):
-                    raise SystemExit(f"{station} {day}: non-finite original concentration")
-                record = (start, end, value)
+                    message = f"{station} {day}: non-finite original value"
+                    raise SystemExit(message)
+                record = (obs_start, obs_end, value)
                 if day in records and records[day] != record:
-                    raise SystemExit(f"{station} {day}: conflicting original records")
+                    message = f"{station} {day}: conflicting original records"
+                    raise SystemExit(message)
                 records[day] = record
 
         group = "holdout" if station in holdouts else "candidate"
-        valid_records = {}
+        valid_records: dict[date, tuple[datetime, datetime, float]] = {}
         for day in dates:
-            start, end, original = records.get(day, (None, None, None))
+            current = records.get(day)
+            original = current[2] if current is not None else None
             merged = joined.get(day)
-            value = original if original is not None and original >= 0 else None
+            value = (
+                original if original is not None and original >= 0 else None
+            )
             merged = merged if merged is not None and merged >= 0 else None
-            if (merged is None) != (value is None) or (
-                value is not None and not math.isclose(value, merged, rel_tol=1e-12, abs_tol=1e-12)
-            ):
-                raise SystemExit(f"{station} {day}: original and merged Betula concentrations disagree")
+            if merged is None or value is None:
+                disagree = merged is not value
+            else:
+                disagree = not math.isclose(
+                    value, merged, rel_tol=1e-12, abs_tol=1e-12
+                )
+            if disagree:
+                message = (
+                    f"{station} {day}: original and merged "
+                    "Betula values differ"
+                )
+                raise SystemExit(message)
 
             flags = []
             if value is None:
                 flags.append("missing")
-            else:
-                valid_records[day] = (start, end, value)
-            if start is not None:
+            start_text = end_text = ""
+            if current is not None:
+                day_start, day_end, _ = current
+                if value is not None:
+                    valid_records[day] = (day_start, day_end, value)
+                start_text = day_start.isoformat().replace("+00:00", "Z")
+                end_text = day_end.isoformat().replace("+00:00", "Z")
                 previous = records.get(day - one_day)
                 following = records.get(day + one_day)
-                if day == dst_date or (previous and previous[1] > start) or (
-                    following and end > following[0]
-                ):
+                overlap_before = (
+                    previous is not None and previous[1] > day_start
+                )
+                overlap_after = (
+                    following is not None and day_end > following[0]
+                )
+                if day == dst_date or overlap_before or overlap_after:
                     flags.append("overlap")
-            daily.append((
-                station, year, day,
-                start.isoformat().replace("+00:00", "Z") if start is not None else "",
-                end.isoformat().replace("+00:00", "Z") if end is not None else "",
-                value, group, "|".join(flags) if flags else "valid",
-            ))
+            daily.append(
+                (
+                    station,
+                    year,
+                    day,
+                    start_text,
+                    end_text,
+                    value,
+                    group,
+                    "|".join(flags) if flags else "valid",
+                )
+            )
         day_counts[station] = (
-            len(valid_records), sum(value > 0 for _, _, value in valid_records.values())
+            len(valid_records),
+            sum(obs > 0 for _, _, obs in valid_records.values()),
         )
 
-        for first, second in zip(dates[::2], dates[1::2]):
-            if dst_date in (first, second) or first not in valid_records or second not in valid_records:
+        # Include the final unpaired day only in the daily table.
+        for first, second in zip(dates[::2], dates[1::2], strict=False):
+            if dst_date in {first, second}:
                 continue
-            start, midpoint, left = valid_records[first]
-            following, end, right = valid_records[second]
-            if midpoint == following:
-                pairs.append((station, year, start, end, left / 2 + right / 2, group))
+            if first not in valid_records or second not in valid_records:
+                continue
+            pair_start, midpoint, left_obs = valid_records[first]
+            next_start, pair_end, right_obs = valid_records[second]
+            if midpoint == next_start:
+                pair_obs = left_obs / 2 + right_obs / 2
+                pairs.append(
+                    (station, year, pair_start, pair_end, pair_obs, group)
+                )
 
 selection = []
 eligible_stations = set()
 if args.reference is not None:
-    files = sorted(args.reference.glob("*.nc"))
+    files = sorted(
+        (*args.reference.glob("*.nc"), *args.reference.glob("*.nc4"))
+    )
     if not files:
-        raise SystemExit(f"{year}: no EXP1 NetCDF files under {args.reference}")
+        message = f"{year}: no EXP1 NetCDF files under {args.reference}"
+        raise SystemExit(message)
 
     model_start = datetime(year, 3, 1, tzinfo=utc)
     model_stop = datetime(year, 7, 1, tzinfo=utc)
     hours = (model_stop - model_start) // one_hour
     elapsed = np.zeros(hours, dtype=bool)
-    reference_values = {station: np.full(hours, np.nan) for station in candidates}
+    initialization_seen = False
+    reference_values = {
+        station: np.full(hours, np.nan) for station in candidates
+    }
     expected_axes = {
-        "lon": (8.525 + np.arange(120) * 0.05, "degrees_east"),
-        "lat": (47.025 + np.arange(80) * 0.05, "degrees_north"),
+        "lon": (8.525 + np.arange(GRID_WIDTH) * 0.05, "degrees_east"),
+        "lat": (47.025 + np.arange(GRID_HEIGHT) * 0.05, "degrees_north"),
     }
     for path in files:
-        with Dataset(path) as file:
-            concentration = file.variables.get("cnc_POLLEN_BIRCH_m22")
-            if getattr(concentration, "substance_name", None) != "POLLEN_BIRCH":
-                raise SystemExit(f"{year}: missing 22 μm birch concentration in {path}")
-            if concentration.dimensions != ("time", "height", "lat", "lon") or (
+        with Dataset(path) as dataset:
+            concentration = dataset.variables.get("cnc_POLLEN_BIRCH_m22")
+            if concentration is None or (
+                getattr(concentration, "substance_name", None)
+                != "POLLEN_BIRCH"
+            ):
+                message = (
+                    f"{year}: missing 22 μm birch concentration in {path}"
+                )
+                raise SystemExit(message)
+            dimensions = ("time", "height", "lat", "lon")
+            if concentration.dimensions != dimensions or (
                 getattr(concentration, "units", None) != "number/m3"
             ):
-                raise SystemExit(f"{year}: unexpected birch dimension order or units in {path}")
-            height = file.variables.get("height")
-            if getattr(height, "units", None) != "m" or not np.array_equal(
-                height[:].astype(float).filled(np.nan), [25, 100, 350, 1050, 2550, 5050]
+                message = (
+                    f"{year}: wrong birch dimension order or units in {path}"
+                )
+                raise SystemExit(message)
+            height = dataset.variables.get("height")
+            layer_centres = [25, 100, 350, 1050, 2550, 5050]
+            if (
+                height is None
+                or getattr(height, "units", None) != "m"
+                or (
+                    not np.array_equal(
+                        height[:].astype(float).filled(np.nan), layer_centres
+                    )
+                )
             ):
-                raise SystemExit(f"{year}: unexpected layer midpoints in {path}")
+                message = f"{year}: unexpected layer midpoints in {path}"
+                raise SystemExit(message)
 
             reversed_axis = {}
             for axis, (expected, units) in expected_axes.items():
-                coordinate = file.variables.get(axis)
-                if getattr(coordinate, "units", None) != units:
-                    raise SystemExit(f"{year}: expected {axis} coordinate in {units} in {path}")
+                coordinate = dataset.variables.get(axis)
+                if (
+                    coordinate is None
+                    or getattr(coordinate, "units", None) != units
+                ):
+                    message = f"{year}: expected {axis} in {units} in {path}"
+                    raise SystemExit(message)
                 values = coordinate[:].astype(float).filled(np.nan)
                 if values.shape != expected.shape:
-                    raise SystemExit(f"{year}: wrong {axis} coordinate size in {path}")
+                    message = f"{year}: wrong {axis} coordinate size in {path}"
+                    raise SystemExit(message)
                 reverse = values[0] > values[-1]
                 ordered = values[::-1] if reverse else values
                 if not np.allclose(ordered, expected, rtol=0, atol=5e-6):
-                    raise SystemExit(f"{year}: wrong {axis} grid centres in {path}")
+                    message = f"{year}: wrong {axis} grid centres in {path}"
+                    raise SystemExit(message)
                 reversed_axis[axis] = reverse
 
-            clock = file.variables["time"]
+            clock = dataset.variables["time"]
             calendar = getattr(clock, "calendar", "standard")
-            stamp = num2date(clock[:], clock.units, calendar, only_use_cftime_datetimes=False,
-                             only_use_python_datetimes=True)
-            bounds_name = getattr(clock, "bounds", None)
-            if bounds_name is None:
-                if getattr(file, "title", "").lower() != "silam_output":
-                    raise SystemExit(f"{year}: no hourly time bounds or SILAM output title in {path}")
-                # SILAM labels its AVERAGE outputs at the right endpoint.
-                interval_bounds = [(end - one_hour, end) for end in stamp]
-            else:
-                bounds = file.variables[bounds_name]
-                if bounds.shape != (len(stamp), 2):
-                    raise SystemExit(f"{year}: invalid time bounds shape in {path}")
-                interval_bounds = num2date(
-                    bounds[:], getattr(bounds, "units", clock.units),
-                    getattr(bounds, "calendar", calendar), only_use_cftime_datetimes=False,
+            labels: list[datetime] = np.asanyarray(
+                num2date(
+                    clock[:],
+                    clock.units,
+                    calendar,
+                    only_use_cftime_datetimes=False,
                     only_use_python_datetimes=True,
                 )
+            ).tolist()
+            bounds_name = getattr(clock, "bounds", None)
+            if bounds_name is None:
+                if getattr(dataset, "title", "").lower() != "silam_output":
+                    message = (
+                        f"{year}: no time bounds or SILAM title in {path}"
+                    )
+                    raise SystemExit(message)
+                # SILAM labels AVERAGE output at the right endpoint.
+                interval_bounds = [(end - one_hour, end) for end in labels]
+            else:
+                bounds = dataset.variables[bounds_name]
+                if bounds.shape != (len(labels), TIME_BOUNDS_COLUMNS):
+                    message = f"{year}: invalid time bounds shape in {path}"
+                    raise SystemExit(message)
+                decoded_bounds = num2date(
+                    bounds[:],
+                    getattr(bounds, "units", clock.units),
+                    getattr(bounds, "calendar", calendar),
+                    only_use_cftime_datetimes=False,
+                    only_use_python_datetimes=True,
+                )
+                interval_bounds = [
+                    (left, right)
+                    for left, right in np.asanyarray(decoded_bounds).tolist()
+                ]
 
             records_to_read = []
             hour_indices = []
-            for position, ((left, right), label) in enumerate(zip(interval_bounds, stamp, strict=True)):
-                left = left.replace(tzinfo=utc)
-                right = right.replace(tzinfo=utc)
-                label = label.replace(tzinfo=utc)
-                if label == model_start and right == model_start:
-                    continue  # Initial snapshot has no complete model hour.
-                offset, remainder = divmod(left - model_start, one_hour)
-                if remainder or right - left != one_hour or not left <= label <= right or (
-                    not 0 <= offset < hours
+            for position, (interval, label) in enumerate(
+                zip(interval_bounds, labels, strict=True)
+            ):
+                interval_start = interval[0].replace(tzinfo=utc)
+                interval_end = interval[1].replace(tzinfo=utc)
+                utc_label = label.replace(tzinfo=utc)
+                if utc_label == interval_end == model_start:
+                    if initialization_seen:
+                        message = (
+                            f"{year}: duplicate EXP1 initialization "
+                            f"at {utc_label}"
+                        )
+                        raise SystemExit(message)
+                    initialization_seen = True
+                    continue
+                offset, remainder = divmod(
+                    interval_start - model_start, one_hour
+                )
+                if (
+                    remainder
+                    or interval_end - interval_start != one_hour
+                    or not interval_start <= utc_label <= interval_end
+                    or not 0 <= offset < hours
                 ):
-                    raise SystemExit(f"{year}: invalid hourly interval {left} to {right} in {path}")
+                    message = (
+                        f"{year}: invalid hourly interval "
+                        f"{interval_start} to {interval_end} in {path}"
+                    )
+                    raise SystemExit(message)
                 if elapsed[offset]:
-                    raise SystemExit(f"{year}: duplicate EXP1 hour ending {right}")
+                    message = (
+                        f"{year}: duplicate EXP1 hour ending {interval_end}"
+                    )
+                    raise SystemExit(message)
                 elapsed[offset] = True
                 records_to_read.append(position)
                 hour_indices.append(offset)
@@ -253,24 +453,38 @@ if args.reference is not None:
                 continue
             for station in candidates:
                 ix, iy = stations[station][-2:]
-                x = 120 - ix if reversed_axis["lon"] else ix - 1
-                y = 80 - iy if reversed_axis["lat"] else iy - 1
-                output = concentration[records_to_read, 0, y, x].astype(float).filled(np.nan)
-                reference_values[station][hour_indices] = output
+                x_index = GRID_WIDTH - ix if reversed_axis["lon"] else ix - 1
+                y_index = GRID_HEIGHT - iy if reversed_axis["lat"] else iy - 1
+                output = concentration[records_to_read, 0, y_index, x_index]
+                reference_values[station][hour_indices] = output.astype(
+                    float
+                ).filled(np.nan)
 
     if not elapsed.all():
         offset = int(np.flatnonzero(~elapsed)[0])
-        raise SystemExit(f"{year}: missing EXP1 hour ending {model_start + (offset + 1) * one_hour}")
+        missing_end = model_start + (offset + 1) * one_hour
+        message = f"{year}: missing EXP1 hour ending {missing_end}"
+        raise SystemExit(message)
 
-    modeled_obs = {station: [] for station in candidates}
-    for station, _, start, end, observed, group in pairs:
+    modeled_obs: dict[str, list[tuple[float, float]]] = {
+        station: [] for station in candidates
+    }
+    for station, _, pair_start, pair_end, observed, group in pairs:
         if group == "holdout":
             continue
-        left = (start - model_start) // one_hour
-        right = (end - model_start) // one_hour
-        values = reference_values[station][left:right]
-        if len(values) != 48 or not np.isfinite(values).all() or (values < 0).any():
-            raise SystemExit(f"{station} {year}: invalid EXP1 concentration for {start} to {end}")
+        first_hour = (pair_start - model_start) // one_hour
+        last_hour = (pair_end - model_start) // one_hour
+        values = reference_values[station][first_hour:last_hour]
+        if (
+            len(values) != PAIR_HOURS
+            or not np.isfinite(values).all()
+            or (values < 0).any()
+        ):
+            message = (
+                f"{station} {year}: invalid EXP1 concentration for "
+                f"{pair_start} to {pair_end}"
+            )
+            raise SystemExit(message)
         modeled_obs[station].append((observed, float(values.mean())))
 
     for station in sorted(candidates):
@@ -278,11 +492,13 @@ if args.reference is not None:
         n_pairs = len(modeled_obs[station])
         r = None
         reason = "insufficient_pairs"
-        if n_pairs >= 2:
-            observed, modeled = np.asarray(modeled_obs[station], dtype=float).T
-            # Shift before centering so a constant decimal stays exactly constant.
-            x = observed - observed[0]
-            y = modeled - modeled[0]
+        if n_pairs >= MIN_PAIRS:
+            observed_values, modeled_values = np.asarray(
+                modeled_obs[station], dtype=float
+            ).T
+            # Shift first so a constant decimal stays exactly constant.
+            x = observed_values - observed_values[0]
+            y = modeled_values - modeled_values[0]
             x -= x.mean()
             y -= y.mean()
             sum_squares = float(np.dot(x, x) * np.dot(y, y))
@@ -290,84 +506,149 @@ if args.reference is not None:
                 reason = "constant_series"
             else:
                 r = float(np.dot(x, y)) / math.sqrt(sum_squares)
-                reason = "eligible" if r > 0.3 else "low_correlation"
-        if n_days < 30:
+                reason = (
+                    "eligible" if r > MIN_CORRELATION else "low_correlation"
+                )
+        if n_days < MIN_DAYS:
             reason = "insufficient_days"
-        elif n_positive < 5:
+        elif n_positive < MIN_POSITIVE_DAYS:
             reason = "insufficient_positive_days"
         eligible = reason == "eligible"
         if eligible:
             eligible_stations.add(station)
-        selection.append((station, year, n_days, n_positive, n_pairs, r, eligible, reason))
+        selection.append(
+            (station, year, n_days, n_positive, n_pairs, r, eligible, reason)
+        )
 
 out = args.out
 out.parent.mkdir(parents=True, exist_ok=True)
 with TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temporary:
     staging = Path(temporary) / out.name
     staging.mkdir(mode=0o700)
-    tables = {
-        "daily.csv": (("id", "year", "date", "start_utc", "end_utc", "obs", "group", "flag"), daily),
+    tables: dict[str, Table] = {
+        "daily.csv": (
+            (
+                "id",
+                "year",
+                "date",
+                "start_utc",
+                "end_utc",
+                "obs",
+                "group",
+                "flag",
+            ),
+            daily,
+        ),
         "pairs.csv": (
             ("id", "year", "start_utc", "end_utc", "obs", "group"),
             [
-                (station, year, start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                 end.strftime("%Y-%m-%dT%H:%M:%SZ"), value, group)
-                for station, _, start, end, value, group in pairs
+                (
+                    station,
+                    year,
+                    pair_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    pair_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    pair_obs,
+                    group,
+                )
+                for station, _, pair_start, pair_end, pair_obs, group in pairs
             ],
         ),
         "station_metadata.csv": (
-            ("id", "location", "lat", "lon", "loc_column_5", "population_coverage",
-             "silam_ix", "silam_iy", "concentration_unit"),
-            [(station, *stations[station], "number/m3") for station in station_ids],
+            (
+                "id",
+                "location",
+                "lat",
+                "lon",
+                "loc_column_5",
+                "population_coverage",
+                "silam_ix",
+                "silam_iy",
+                "concentration_unit",
+            ),
+            [
+                (station, *stations[station], "number/m3")
+                for station in station_ids
+            ],
         ),
     }
     if args.reference is not None:
         tables["selection.csv"] = (
-            ("id", "year", "n_days", "n_positive", "n_pairs", "r", "eligible", "reason"),
+            (
+                "id",
+                "year",
+                "n_days",
+                "n_positive",
+                "n_pairs",
+                "r",
+                "eligible",
+                "reason",
+            ),
             selection,
         )
     for name, (columns, rows) in tables.items():
-        with (staging / name).open("w", encoding="utf-8", newline="") as file:
-            writer = csv.writer(file)
+        with (staging / name).open("w", encoding="utf-8", newline="") as table:
+            writer = csv.writer(table)
             writer.writerow(columns)
             writer.writerows(rows)
-    with (staging / "stations.prn").open("w", encoding="utf-8") as file:
+    with (staging / "stations.prn").open("w", encoding="utf-8") as prn:
         for station in station_ids:
             lat, lon = stations[station][1:3]
-            file.write(f"station = {station} {lat:.10g} {lon:.10g} 0 {station}\n")
+            prn.write(
+                f"station = {station} {lat:.10g} {lon:.10g} 0 {station}\n"
+            )
 
-    # The Fortran reader expects contiguous station blocks and end times in UTC.
+    # The Fortran reader expects station blocks with end times in UTC.
     observation_sets = {"eval.ts": holdouts}
     if eligible_stations:
         observation_sets["assim.ts"] = eligible_stations
     for name, included in observation_sets.items():
-        with (staging / name).open("w", encoding="utf-8") as file:
-            for station, _, _, end, value, _ in pairs:
+        with (staging / name).open("w", encoding="utf-8") as series:
+            for station, _year, _start, pair_end, pair_obs, _group in pairs:
                 if station in included:
-                    stamp = f"{end.year} {end.month} {end.day} {end.hour}"
-                    file.write(f"{station} POLLEN_BIRCH {stamp} 48 {value:.16g} 6\n")
+                    stamp = (
+                        f"{pair_end.year} {pair_end.month} "
+                        f"{pair_end.day} {pair_end.hour}"
+                    )
+                    series.write(
+                        f"{station} POLLEN_BIRCH {stamp} {PAIR_HOURS} "
+                        f"{pair_obs:.16g} 6\n"
+                    )
 
     if not out.exists():
         staging.rename(out)
     else:
         if out.is_symlink() or not out.is_dir():
-            raise SystemExit(f"{year}: invalid observation output directory {out}")
+            message = f"{year}: invalid observation output directory {out}"
+            raise SystemExit(message)
         ordered_files = [*tables, "stations.prn", *observation_sets]
         for name in ordered_files:
             target = out / name
-            if target.is_symlink() or (target.exists() and target.read_bytes() != (
-                staging / name
-            ).read_bytes()):
-                raise SystemExit(f"{year}: existing product differs: {target}")
-        # Publish the assimilation series last, once the selection and inputs exist.
+            if target.is_symlink() or (
+                target.exists()
+                and target.read_bytes() != (staging / name).read_bytes()
+            ):
+                message = f"{year}: existing product differs: {target}"
+                raise SystemExit(message)
+        # Publish assimilation after all other inputs and the selection.
         for name in ordered_files:
             try:
                 (out / name).hardlink_to(staging / name)
-            except FileExistsError:
+            except FileExistsError as exc:  # ruff: ignore[try-except-in-loop]
+                # Check each atomic publication independently for races.
                 if (out / name).read_bytes() != (staging / name).read_bytes():
-                    raise SystemExit(f"{year}: concurrent output differs: {out / name}")
+                    message = (
+                        f"{year}: concurrent output differs: {out / name}"
+                    )
+                    raise SystemExit(message) from exc
 
 if args.reference is not None and not eligible_stations:
-    raise SystemExit(f"{year}: no eligible assimilation station; see {out / 'selection.csv'}")
+    message = (
+        f"{year}: no eligible assimilation station; "
+        f"see {out / 'selection.csv'}"
+    )
+    raise SystemExit(message)
 
-print(f"{year}: {len(stations)} stations, {len(daily)} station-days, {len(pairs)} pairs in {out}")
+sys.stdout.write(
+    f"{year}: {len(stations)} stations, {len(daily)} station-days, "
+    f"{len(pairs)} pairs in {out}\n"
+)

@@ -78,7 +78,8 @@ c4 = xr.Dataset(
     },
     coords={"year": [2018, 2019], "lat": c4_lat, "lon": c4_lon},
 )
-c4.to_netcdf(raw / "C4_distribution_NUS_v2.2.nc")
+c4_name = "C4_distribution_NUS_v2.2.nc"
+c4.to_netcdf(raw / c4_name)
 
 to_equal_area = Transformer.from_crs(4326, 3035, always_xy=True)
 west, south, east, north = to_equal_area.transform_bounds(
@@ -95,7 +96,20 @@ first_cell = box(
     lon[0] - 0.125, lat[0] - 0.125, lon[0] + 0.125, lat[0] + 0.125
 ).segmentize(0.002)
 first_area = gpd.GeoSeries([first_cell], crs=4326).to_crs(3035).area.iloc[0]
-with ZipFile(raw / "Total_IR.zip", "w") as irrigation_zip:
+zero_y = int(np.searchsorted(lat, 48.25))
+zero_x = int(np.searchsorted(lon, 11.5))
+zero_west, zero_south, zero_east, zero_north = to_equal_area.transform_bounds(
+    lon[zero_x] - 0.125, lat[zero_y] - 0.125, lon[zero_x] + 0.125, lat[zero_y] + 0.125
+)
+zero_rows = slice(
+    int(np.floor((north - zero_north) / 1000)), int(np.ceil((north - zero_south) / 1000))
+)
+zero_columns = slice(
+    int(np.floor((zero_west - west) / 1000)), int(np.ceil((zero_east - west) / 1000))
+)
+irrigation_tiff = "Total_IR_A_2020.tif"
+irrigation_zip_name = "Total_IR.zip"
+with ZipFile(raw / irrigation_zip_name, "w") as irrigation_zip:
     for year, hectares in [(2019, 30.0), (2020, 10.0)]:
         name = f"Total_IR_A_{year}.tif"
         with rasterio.open(
@@ -115,6 +129,7 @@ with ZipFile(raw / "Total_IR.zip", "w") as irrigation_zip:
             if year == 2020:
                 hectares_per_cell[row, column] = 60
                 hectares_per_cell[row, column + 1] = -9999
+                hectares_per_cell[zero_rows, zero_columns] = 0
             raster.write(hectares_per_cell, 1)
         irrigation_zip.write(a05_units / name, name)
 
@@ -133,13 +148,16 @@ for scenario, extent in {
         for path in sorted(source.glob("VerwaltungsEinheit.*")):
             boundary_zip.write(path, path.name)
 
-for scenario in ("valid", "out_of_range", "wrong_boundary"):
+for scenario in ("valid", "valid_tiff", "out_of_range", "wrong_boundary"):
     case = a05_units / scenario
     case.mkdir(exist_ok=True)
     case_raw = case / "raw/physiography"
     case_raw.mkdir(parents=True)
-    for name in ("C4_distribution_NUS_v2.2.nc", "Total_IR.zip"):
-        os.link(raw / name, case_raw / name)
+    os.link(raw / c4_name, case_raw / c4_name)
+    if scenario == "valid_tiff":
+        os.link(a05_units / irrigation_tiff, case_raw / irrigation_tiff)
+    else:
+        os.link(raw / irrigation_zip_name, case_raw / irrigation_zip_name)
     boundary_case = "wrong_boundary" if scenario == "wrong_boundary" else "valid"
     os.link(a05_units / boundary_case / "alkis-verwaltung.zip", case_raw / "alkis-verwaltung.zip")
     era5_fixture = era5.copy(deep=True)
@@ -156,7 +174,7 @@ for scenario in ("valid", "out_of_range", "wrong_boundary"):
         check=False,
     )
     (case / "conversion.log").write_text(result.stdout + result.stderr, encoding="utf-8")
-    if scenario == "valid":
+    if scenario in {"valid", "valid_tiff"}:
         assert result.returncode == 0, f"{scenario}: {result.stderr or result.stdout}"
     else:
         assert result.returncode != 0, f"{scenario} was accepted"
@@ -166,6 +184,158 @@ for scenario in ("valid", "out_of_range", "wrong_boundary"):
         }[scenario]
         assert diagnostic in result.stderr + result.stdout, f"{scenario}: missing {diagnostic} diagnostic"
         assert not any((case / "inputs/static" / name).exists() for name in (*products, "manifest.json"))
+
+for scenario, diagnostics in {
+    "wrong_irrigation_projection": ("EPSG:3035",),
+    "unverified_irrigation_zip": ("published Zenodo MD5",),
+    "ambiguous_irrigation_source": (
+        f"exactly one of {irrigation_zip_name} or {irrigation_tiff}",
+    ),
+    "unsupported_irrigation_coverage": (
+        "lacks documented irrigation coverage for the G4 grid", "Switzerland", "Liechtenstein",
+    ),
+}.items():
+    case = a05_units / scenario
+    case_raw = case / "raw/physiography"
+    case_raw.mkdir(parents=True)
+    if scenario == "wrong_irrigation_projection":
+        with (
+            rasterio.open(a05_units / irrigation_tiff) as source,
+            rasterio.open(
+                case_raw / irrigation_tiff, "w",
+                **(dict(source.profile) | {"crs": "EPSG:4326"}),
+            ) as raster,
+        ):
+            raster.set_band_unit(1, "ha")
+            raster.write(source.read(1), 1)
+    elif scenario == "unsupported_irrigation_coverage":
+        with (
+            rasterio.open(a05_units / irrigation_tiff) as source,
+            rasterio.open(
+                case_raw / irrigation_tiff, "w", **(dict(source.profile) | {"nodata": None})
+            ) as raster,
+        ):
+            raster.write(np.zeros((source.height, source.width), dtype=source.dtypes[0]), 1)
+    elif scenario != "unverified_irrigation_zip":
+        os.link(a05_units / irrigation_tiff, case_raw / irrigation_tiff)
+    if scenario in {"ambiguous_irrigation_source", "unverified_irrigation_zip"}:
+        os.link(raw / irrigation_zip_name, case_raw / irrigation_zip_name)
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(script.relative_to(s)), "--only", "irrigation",
+            "--raw", str(case / "raw"), "--root", str(case),
+        ],
+        cwd=s,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    (case / "conversion.log").write_text(output, encoding="utf-8")
+    assert result.returncode != 0, f"{scenario} was accepted"
+    assert all(diagnostic in output for diagnostic in diagnostics), f"{scenario}: {output}"
+    assert not (case / "inputs/static/irrigated_area.nc").exists(), scenario
+    assert not (case / "inputs/static/manifest.json").exists(), scenario
+
+zero_fixture = a05_units / "zero_irrigation_fixture"
+zero_raw = a05_units / "unsupported_irrigation_coverage/raw"
+result = subprocess.run(
+    [
+        sys.executable, "-B", str(script.relative_to(s)), "--fixture", "--only", "irrigation",
+        "--raw", str(zero_raw), "--root", str(zero_fixture),
+    ],
+    cwd=s,
+    capture_output=True,
+    text=True,
+    encoding="utf-8",
+    check=False,
+)
+output = result.stdout + result.stderr
+(a05_units / "zero_irrigation_fixture.log").write_text(output, encoding="utf-8")
+assert result.returncode == 0, output
+with Dataset(zero_fixture / "inputs/static/irrigated_area.nc") as dataset:
+    np.testing.assert_array_equal(dataset["irrigated_area"][:].filled(np.nan), 0)
+    np.testing.assert_allclose(dataset["valid_fraction"][:].filled(np.nan), 1, rtol=0, atol=1e-7)
+
+for scenario, input_name in {
+    "valid": irrigation_zip_name,
+    "valid_tiff": irrigation_tiff,
+}.items():
+    case = a05_units / scenario
+    static = case / "inputs/static"
+    with (static / "manifest.json").open(encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    source = manifest["inputs"]["irrigated_area"]
+    path = case / "raw/physiography" / input_name
+    assert source["path"] == input_name, source
+    with path.open("rb") as stream:
+        assert source["sha256"] == hashlib.file_digest(stream, "sha256").hexdigest(), source
+    assert source["year"] == expected_years["irrigated_area"], source
+    assert source["version"] == "2", source
+    if input_name == irrigation_zip_name:
+        assert source["member"] == irrigation_tiff, source
+    else:
+        assert "member" not in source, source
+
+with (
+    Dataset(a05_units / "valid/inputs/static/irrigated_area.nc") as zipped,
+    Dataset(a05_units / "valid_tiff/inputs/static/irrigated_area.nc") as direct,
+):
+    for name in ("irrigated_area", "valid_fraction"):
+        np.testing.assert_array_equal(
+            direct[name][:].filled(np.nan), zipped[name][:].filled(np.nan), err_msg=name
+        )
+    for dataset in (zipped, direct):
+        assert dataset["irrigated_area"][0, zero_y, zero_x] == 0
+        np.testing.assert_allclose(dataset["valid_fraction"][0, zero_y, zero_x], 1, rtol=0, atol=1e-7)
+print("PASS A5 irrigation: direct 2020 TIFF and ZIP agree on fractions and coverage")
+
+for scenario in ("c4_percentage", "c4_missing_unit"):
+    case = a05_units / scenario
+    case_raw = case / "raw/physiography"
+    case_raw.mkdir(parents=True)
+    percentage_values = c4_values[:, ::-1, :].transpose(0, 2, 1) * 100
+    percentage = xr.Dataset(
+        {"C4_area": (("years", "lon", "lat"), percentage_values)},
+        coords={"years": [2018.0, 2019.0], "lat": c4_lat[::-1], "lon": c4_lon},
+    )
+    if scenario == "c4_percentage":
+        percentage.attrs["C4 area abundance in each pixel"] = (
+            "unit: percentage of land surface area, range: 0-100"
+        )
+    percentage.to_netcdf(case_raw / c4_name)
+    result = subprocess.run(
+        [
+            sys.executable, "-B", str(script.relative_to(s)), "--fixture", "--only", "c4",
+            "--raw", str(case / "raw"), "--root", str(case),
+        ],
+        cwd=s,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    (case / "conversion.log").write_text(output, encoding="utf-8")
+    product = case / "inputs/static/c4_frac.nc"
+    if scenario == "c4_percentage":
+        assert result.returncode == 0, f"{scenario}: {output}"
+        with (
+            xr.open_dataset(a05_units / "valid/inputs/static/c4_frac.nc") as fraction,
+            xr.open_dataset(product) as converted,
+        ):
+            for name in ("time", "lat", "lon"):
+                np.testing.assert_array_equal(converted[name].values, fraction[name].values, err_msg=name)
+            for name in ("c4_frac", "valid_fraction"):
+                assert converted[name].dims == fraction[name].dims, name
+                np.testing.assert_allclose(
+                    converted[name].values, fraction[name].values, rtol=0, atol=1e-7, err_msg=name
+                )
+    else:
+        assert result.returncode != 0, f"{scenario} was accepted"
+        assert "2019 C4 C4_area has no verifiable fraction unit" in output, output
+        assert not product.exists(), scenario
 
 to_rectangular_equal_area = Transformer.from_crs(4326, 6933, always_xy=True)
 _, c4_edge_y = to_rectangular_equal_area.transform(
@@ -254,6 +424,23 @@ for label, static in [
 
     manifest = json.loads((static / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["synthetic"] == (label == "synthetic"), label
+    if label == "production":
+        production_raw = d / "raw/physiography"
+        irrigation_inputs = [
+            production_raw / name for name in (irrigation_zip_name, irrigation_tiff)
+            if (production_raw / name).is_file()
+        ]
+        assert len(irrigation_inputs) == 1, "A5 requires one current production irrigation source"
+        for name, path in {
+            "c4_frac": production_raw / c4_name,
+            "irrigated_area": irrigation_inputs[0],
+        }.items():
+            assert path.is_file(), f"BLOCKED A5: production missing {path}"
+            source = manifest["inputs"][name]
+            assert source["path"] == path.name, source
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            assert source["sha256"] == digest, source
     for name in products:
         assert manifest["outputs"][name]["sha256"] == hashlib.sha256((static / name).read_bytes()).hexdigest(), name
 

@@ -193,7 +193,7 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
             "source_area_km2": before.area / 1e6,
             "repair_area_delta_m2": projected.area - before.area,
             "repair": "GEOS linework polygon parts" if projected is not before else None,
-            "polygon_parts": shapely.get_num_geometries(projected),
+            "polygon_parts": int(shapely.get_num_geometries(projected)),
             "output_crs": "EPSG:3035",
         })
         if args.fixture:

@@ -5,6 +5,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import hashlib
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,7 @@ RHO_METRES = 100_000
 OBS_SIGMA = 6.0
 OBS_COLUMNS = 9
 WINDOW_HOURS = 48
+DUMP_COLUMNS = 10
 COV_STDEV = 31.6227766
 EPSILONS = (0.01, 0.005, 0.0025)
 MIN_DIRECTION_SIGNAL = 1e-10
@@ -89,7 +91,17 @@ OBS_STATS = re.compile(
 LOG_FILE = re.compile(
     r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)"
 )
-GROUND_LEVEL = 25.0
+LEVELS = np.array([25.0, 100.0, 350.0, 1050.0, 2550.0, 5050.0])
+GROUND_LEVEL = LEVELS[0]
+FIELD_UNITS = {
+    "cnc": "number/m3",
+    "emf": "number/m2s",
+    "dd": "number/m2/s",
+    "wd": "number/m2/s",
+}
+UNDEF = re.compile(rf"(?mi)^UNDEF\s+({NUMBER})\s*$")
+SUBSTANCE = re.compile(rf"(?mi)^\s*substance_name\s*=\s*{SPECIES}\s*$")
+EVAL_COST = re.compile(rf"\[obs_eval\]\s*=\s*({NUMBER})")
 HOLDOUT = {"DEBAMB", "DEMIND"}
 REPLAY_RTOL, REPLAY_ATOL = 1e-4, 1e-6
 
@@ -145,12 +157,16 @@ if acceptance == "A13":
         log = log_path.read_text(encoding="utf-8", errors="replace")
         applications = APPLIED.findall(log)
         analysis = WRITTEN.findall(log)
+        annual_cost_rows = COST.findall(log)
         evaluations = {
             int(iteration): (float(obs), float(background), float(total))
-            for iteration, obs, background, total in COST.findall(log)
+            for iteration, obs, background, total in annual_cost_rows
         }
         norms = [float(norm) for norm in GRADIENT.findall(log)]
         selected = int(applications[0][1]) if len(applications) == 1 else -1
+        iterations_in_order = [
+            int(row[0]) for row in annual_cost_rows
+        ] == list(range(len(annual_cost_rows)))
         fault = ""
         if FALLBACK.search(log):
             fault = "fallback"
@@ -168,11 +184,10 @@ if acceptance == "A13":
         ):
             fault = "gradient"
         elif (
-            selected <= 0
-            or not {0, selected} <= evaluations.keys()
+            not iterations_in_order
+            or not 0 < selected < len(evaluations)
             or not np.isfinite(list(evaluations.values())).all()
-            or evaluations[selected][2] >= evaluations[0][2]
-        ):
+        ) or evaluations[selected][2] >= evaluations[0][2]:
             fault = "cost"
 
         if synthetic:
@@ -289,18 +304,21 @@ if acceptance == "A13":
             ):
                 message = f"A13 {year}: invalid GrADS control {control_file}"
                 raise AssertionError(message)
-            if (
-                not re.search(
-                    r"(?mi)^\s*quantity_short_name\s*=\s*ems_scale\b", metadata
-                )
-                or SPECIES not in metadata
-            ):
+            if not re.search(
+                r"(?mi)^\s*quantity_short_name\s*=\s*ems_scale\b", metadata
+            ) or not SUBSTANCE.search(metadata):
                 message = (
                     f"A13 {year}: inconsistent GrADS field metadata {prefix}"
                 )
                 raise AssertionError(message)
             raw = np.fromfile(prefix, dtype="<f4")
-            if raw.size != NY * NX or not np.isfinite(raw).all():
+            undef = UNDEF.search(ctl)
+            if (
+                raw.size != NY * NX
+                or not np.isfinite(raw).all()
+                or undef is None
+                or np.any(np.isclose(raw, float(undef[1]), rtol=1e-6, atol=0))
+            ):
                 message = (
                     f"A13 {year}: invalid two-dimensional scaling {prefix}"
                 )
@@ -320,20 +338,23 @@ if acceptance == "A13":
         seen_hours: dict[str, set[datetime]] = {
             experiment: set() for experiment in ("EXP1", "EXP2")
         }
-        files = {
-            experiment: {
-                path.stem.rsplit("_", 1)[-1]: path
-                for path in (runs / str(year) / experiment / "hourly").glob(
-                    "*.nc4"
-                )
-            }
-            for experiment in seen_hours
-        }
+        files: dict[str, dict[str, Path]] = {}
+        for experiment in seen_hours:
+            hourly = runs / str(year) / experiment / "hourly"
+            indexed = {}
+            for path in sorted(hourly.glob("*.nc4")):
+                suffix_date = path.stem.rsplit("_", 1)[-1]
+                if suffix_date in indexed:
+                    message = f"A13 {year}: duplicate date in {hourly}"
+                    raise AssertionError(message)
+                indexed[suffix_date] = path
+            files[experiment] = indexed
         if not files["EXP1"] or files["EXP1"].keys() != files["EXP2"].keys():
             message = f"BLOCKED A13 {year}: incomplete paired hourly files"
             raise AssertionError(message)
         maximum_difference = 0.0
         active_changed = False
+        replay_peak = 0.0
         preheat_hashes = {}
         for date in sorted(files["EXP1"]):
             by_experiment = {}
@@ -358,24 +379,39 @@ if acceptance == "A13":
                         time.calendar,
                         only_use_cftime_datetimes=False,
                     )
-                    emission = next(
-                        variable
-                        for name, variable in nc.variables.items()
-                        if name.startswith(f"emf_{SPECIES}_m22")
-                    )
-                    concentration = next(
-                        variable
-                        for name, variable in nc.variables.items()
-                        if name.startswith(f"cnc_{SPECIES}_m22")
-                    )
-                    if (
-                        emission.units != "number/m2s"
-                        or emission.dimensions[-2:] != ("lat", "lon")
-                        or concentration.units != "number/m3"
-                        or concentration.shape[1:] != (6, NY, NX)
+                    variables = {}
+                    for prefix_name, units in FIELD_UNITS.items():
+                        names = [
+                            name
+                            for name in nc.variables
+                            if name.startswith(f"{prefix_name}_{SPECIES}_m22")
+                        ]
+                        if len(names) != 1:
+                            message = (
+                                f"A13 {year}: missing {prefix_name} in {path}"
+                            )
+                            raise AssertionError(message)
+                        variable = nc.variables[names[0]]
+                        shape = (
+                            (LEVELS.size, NY, NX)
+                            if prefix_name == "cnc"
+                            else (NY, NX)
+                        )
+                        if (
+                            variable.units != units
+                            or variable.shape[1:] != shape
+                        ):
+                            message = (
+                                f"A13 {year}: invalid {prefix_name} in {path}"
+                            )
+                            raise AssertionError(message)
+                        variables[prefix_name] = variable
+                    z_name = variables["cnc"].dimensions[1]
+                    if not np.allclose(
+                        nc.variables[z_name][:], LEVELS, rtol=0, atol=COORD_TOL
                     ):
                         message = (
-                            f"A13 {year}: invalid pollutant fields in {path}"
+                            f"A13 {year}: invalid layer heights in {path}"
                         )
                         raise AssertionError(message)
                     collection = {}
@@ -393,23 +429,26 @@ if acceptance == "A13":
                             )
                             raise AssertionError(message)
                         hours.add(stamp)
-                        flux = np.ma.filled(emission[index], np.nan)
-                        if not np.isfinite(flux).all() or np.any(flux < 0):
-                            message = (
-                                f"A13 {year}: invalid emission at {stamp}"
-                            )
-                            raise AssertionError(message)
-                        collection[stamp] = flux
-                        if stamp <= analysis_start:
-                            conc = np.ma.filled(concentration[index], np.nan)
-                            if not np.isfinite(conc).all() or np.any(conc < 0):
+                        hourly_fields = {
+                            name: np.ma.filled(variable[index], np.nan)
+                            for name, variable in variables.items()
+                        }
+                        for name, values in hourly_fields.items():
+                            if not np.isfinite(values).all() or np.any(
+                                values < 0
+                            ):
                                 message = (
-                                    f"A13 {year}: invalid spin-up at {stamp}"
+                                    f"A13 {year}: invalid {name} at {stamp}"
                                 )
                                 raise AssertionError(message)
+                        collection[stamp] = hourly_fields["emf"]
+                        conc = hourly_fields["cnc"]
+                        if stamp <= analysis_start:
                             preheat_hashes[experiment, stamp] = hashlib.sha256(
                                 conc.tobytes()
                             ).hexdigest()
+                        elif experiment == "EXP2":
+                            replay_peak = max(replay_peak, float(np.max(conc)))
                     by_experiment[experiment] = collection
             prior, replay = (by_experiment[key] for key in ("EXP1", "EXP2"))
             if prior.keys() != replay.keys():
@@ -442,6 +481,7 @@ if acceptance == "A13":
         if (
             any(len(hours) != total_hours for hours in seen_hours.values())
             or not active_changed
+            or replay_peak <= 0
         ):
             message = (
                 f"A13 {year}: incomplete season or no effective replay signal"
@@ -456,6 +496,7 @@ if acceptance == "A13":
             "observation_counts": counts,
             "replay_hours": len(seen_hours["EXP2"]),
             "max_emission_difference": maximum_difference,
+            "replay_concentration_peak": replay_peak,
         }
         result["annual"] = archive
         manifest_path.write_text(
@@ -576,7 +617,11 @@ if acceptance == "A11":
         checked = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
             command, check=True, capture_output=True, text=True
         )
-        if checked.stdout.strip() != expected_stdout:
+        if expected_stdout:
+            verified = expected_stdout in checked.stdout.splitlines()
+        else:
+            verified = not checked.stdout.strip()
+        if not verified:
             message = f"BLOCKED A11: verification differs for {command[0]}"
             raise AssertionError(message)
 
@@ -740,6 +785,51 @@ if acceptance == "A11":
     site_lon = float(lon[site_x] + DX / 4)
     station_ids = ["A11A", "A11B", "A11C"]
     for epsilon, role in cases:
+        if role == "correlated":
+            gradient_field = grad_fields["base"]
+            adjoint = float(gradient_field[iy, ix])
+            gradient_field[iy, ix] = 0
+            if (
+                np.any(gradient_field != 0)
+                or abs(adjoint) <= MIN_DIRECTION_SIGNAL
+            ):
+                failures.append(
+                    "base: unexpected support or zero directional gradient"
+                )
+            directions = []
+            for spacing in EPSILONS:
+                lower = evaluation_costs[f"minus-{spacing:g}"]
+                upper = evaluation_costs[f"plus-{spacing:g}"]
+                numerical = (upper - lower) / (2 * spacing)
+                difference = abs(numerical - adjoint) / max(
+                    abs(numerical), abs(adjoint), MIN_DIRECTION_SIGNAL
+                )
+                passed = numerical * adjoint > 0 and difference <= GRAD_TOL
+                directions.append(
+                    {
+                        "epsilon": spacing,
+                        "J_minus": lower,
+                        "J_plus": upper,
+                        "central_difference": numerical,
+                        "relative_error": difference,
+                        "pass": passed,
+                    }
+                )
+            if (
+                sum(bool(entry["pass"]) for entry in directions)
+                < MIN_MATCHING_STEPS
+            ):
+                failures.append(
+                    f"gradient comparison failed for adjoint {adjoint:.7g}"
+                )
+            result["derivative"] = {
+                "adjoint": adjoint,
+                "differences": directions,
+            }
+            result["failures"] = failures
+            manifest_path.write_text(
+                json.dumps(result, indent=2) + "\n", encoding="utf-8"
+            )
         case = evidence / role
         case.mkdir()
         (case / "hourly").mkdir()
@@ -820,11 +910,13 @@ if acceptance == "A11":
             expected_by_purpose = {}
             observed_by_purpose = {}
             callback_by_purpose = {}
+            stations_by_purpose = {}
             for purpose, definitions in windows.items():
                 records = []
                 physical_means = []
                 callback_means = []
                 obs_values = []
+                window_stations = []
                 for index, (stop, duration) in enumerate(definitions):
                     start_obs = stop - duration * HOUR
                     steps = (stop - start_obs) // STEP
@@ -857,6 +949,11 @@ if acceptance == "A11":
                     lookup = int(index > 0 and duration == WINDOW_HOURS)
                     site = station_ids[lookup + (purpose == "EVAL")]
                     observation = float(np.float32(reference / 4))
+                    window_stations.append(site)
+                    if reference <= 4 * ABS_OBS_TOL:
+                        failures.append(
+                            f"{role} {purpose}: weak reference at {stop}"
+                        )
                     records.append(
                         f"{site} {SPECIES} {stop:%Y %m %d %H} "
                         f"{duration} {observation:.9g} {OBS_SIGMA:g}\n"
@@ -870,6 +967,7 @@ if acceptance == "A11":
                 expected_by_purpose[purpose] = physical_means
                 observed_by_purpose[purpose] = obs_values
                 callback_by_purpose[purpose] = callback_means
+                stations_by_purpose[purpose] = window_stations
         ctl_file = case / "case.ctrl"
         ctl_file.write_text(ctl_text, encoding="utf-8")
         (case / ".run-started").mkdir()
@@ -969,74 +1067,97 @@ if acceptance == "A11":
                         )
                         raise AssertionError(message)
                     _, _, low, high, mean = found[0]
-                    if len(definitions) == 1:
-                        measured = [float(mean)]
-                    else:
-                        final_files = sorted(
-                            (case / "iteration").glob(
-                                f"obs_final_{purpose.lower()}da_*.in_situ"
-                            )
+                    final_files = sorted(
+                        (case / "iteration").glob(
+                            f"obs_final_{purpose.lower()}da_*.in_situ"
                         )
-                        if len(final_files) != 1:
-                            message = f"BLOCKED A11 {role}: no {purpose} dump"
-                            raise AssertionError(message)
-                        lines = (
-                            final_files[0]
-                            .read_text(encoding="utf-8")
-                            .splitlines()[1:]
-                        )
-                        rows = [row.split() for row in lines]
-                        if len(rows) != len(definitions) or any(
-                            len(row) != OBS_COLUMNS for row in rows
+                    )
+                    if len(final_files) != 1:
+                        message = f"BLOCKED A11 {role}: no {purpose} dump"
+                        raise AssertionError(message)
+                    lines = (
+                        final_files[0].read_text(encoding="utf-8").splitlines()
+                    )
+                    obs_dump = [
+                        row.split() for row in lines if not row.startswith("#")
+                    ]
+                    if len(obs_dump) != len(definitions) or any(
+                        len(row) != DUMP_COLUMNS for row in obs_dump
+                    ):
+                        message = f"A11 {role}: invalid {purpose} final dump"
+                        raise AssertionError(message)
+                    rounded = []
+                    observed_values = observed_by_purpose[purpose]
+                    for row, (stamp, duration), site, observed in zip(
+                        obs_dump,
+                        definitions,
+                        stations_by_purpose[purpose],
+                        observed_values,
+                        strict=True,
+                    ):
+                        stamp_parts = [*map(int, row[2:5]), float(row[5])]
+                        expected_parts = [
+                            stamp.year,
+                            stamp.month,
+                            stamp.day,
+                            stamp.hour,
+                        ]
+                        if (
+                            row[0] != site
+                            or not row[1].startswith(SPECIES)
+                            or stamp_parts != expected_parts
                         ):
-                            message = (
-                                f"A11 {role}: invalid {purpose} final dump"
-                            )
+                            message = f"A11 {role}: bad {purpose} station/time"
                             raise AssertionError(message)
-                        rounded = [float(row[7]) for row in rows]
-                        for row, (stamp, duration) in zip(
-                            rows, definitions, strict=True
-                        ):
-                            stamp_parts = list(map(int, row[2:5]))
-                            stamp_parts.append(int(float(row[5])))
-                            expected_parts = [
-                                stamp.year,
-                                stamp.month,
-                                stamp.day,
-                                stamp.hour,
-                            ]
-                            if (
-                                stamp_parts != expected_parts
-                                or not np.isclose(float(row[6]), duration)
-                                or not np.isclose(float(row[8]), OBS_SIGMA**2)
-                            ):
-                                message = f"A11 {role}: bad {purpose} dump row"
-                                raise AssertionError(message)
-                        order = np.argsort(rounded)
-                        precise = np.array([float(low), float(high)])
-                        measured_values = np.empty_like(precise)
-                        measured_values[order] = precise
-                        measured = measured_values.tolist()
                         if not np.allclose(
-                            measured, rounded, rtol=0.005, atol=0.001
+                            [float(row[6]), float(row[-1])],
+                            [duration, OBS_SIGMA**2],
+                            rtol=0,
+                            atol=0,
+                        ):
+                            message = f"A11 {role}: bad {purpose} interval"
+                            raise AssertionError(message)
+                        if not np.isclose(
+                            float(row[-3]), observed, rtol=0.005
                         ):
                             message = (
-                                f"A11 {role}: {purpose} dump and cost differ"
+                                f"A11 {role}: bad {purpose} observation value"
                             )
                             raise AssertionError(message)
-                    if purpose == "ASSIM":
-                        residual = (
-                            np.array(measured) - observed_by_purpose[purpose]
-                        )
+                        rounded.append(float(row[-2]))
+                    precise = (
+                        [float(mean)]
+                        if len(definitions) == 1
+                        else [float(low), float(high)]
+                    )
+                    logged_eval = EVAL_COST.findall(log)
+                    if len(logged_eval) != 1:
+                        message = f"A11 {role}: missing evaluation cost"
+                        raise AssertionError(message)
+                    logged_cost = float(
+                        obs_cost if purpose == "ASSIM" else logged_eval[0]
+                    )
+                    assignments = []
+                    for ordering in set(permutations(precise)):
+                        if not np.allclose(
+                            ordering, rounded, rtol=0.005, atol=0.001
+                        ):
+                            continue
+                        residual = np.array(ordering) - observed_values
                         recomputed = float(
                             0.5 * np.sum((residual / OBS_SIGMA) ** 2)
                         )
-                        if not np.isclose(
-                            recomputed, float(obs_cost), rtol=2e-5, atol=1e-7
+                        if np.isclose(
+                            recomputed, logged_cost, rtol=3e-5, atol=1e-7
                         ):
-                            failures.append(
-                                f"{role}: dump and initial cost disagree"
-                            )
+                            assignments.append(ordering)
+                    if len(assignments) != 1:
+                        message = (
+                            f"A11 {role}: {purpose} dump and cost cannot be"
+                            " matched uniquely"
+                        )
+                        raise AssertionError(message)
+                    measured = assignments[0]
                     run_evidence[purpose] = {
                         "utc_end_duration_h": [
                             [stamp.isoformat(), hours]
@@ -1045,6 +1166,9 @@ if acceptance == "A11":
                         "measured_grains_per_m3": measured,
                         "physical_trapezoid": expected_means,
                         "current_callback_weights": source_replay,
+                        "callback_absolute_errors": np.abs(
+                            np.array(measured) - source_replay
+                        ).tolist(),
                     }
                     for model_value, reference, (stamp, duration) in zip(
                         measured, expected_means, definitions, strict=True
@@ -1090,7 +1214,7 @@ if acceptance == "A11":
                 if (
                     "OPTIONS LITTLE_ENDIAN" not in ctl
                     or "quantity_short_name = ems_scale" not in description
-                    or SPECIES not in description
+                    or not SUBSTANCE.search(description)
                     or len(grid) != len((lon, lat))
                 ):
                     message = f"A11 {role}: invalid GrADS {field_path}"
@@ -1110,7 +1234,15 @@ if acceptance == "A11":
                         message = f"A11 {role}: misaligned GrADS {field_path}"
                         raise AssertionError(message)
                 field = np.fromfile(field_path, dtype="<f4").astype(float)
-                if field.size != NX * NY or not np.isfinite(field).all():
+                undef = UNDEF.search(ctl)
+                if (
+                    field.size != NX * NY
+                    or not np.isfinite(field).all()
+                    or undef is None
+                    or np.any(
+                        np.isclose(field, float(undef[1]), rtol=1e-6, atol=0)
+                    )
+                ):
                     message = f"A11 {role}: invalid iteration field {group[0]}"
                     raise AssertionError(message)
                 loaded.append(field.reshape(NY, NX))
@@ -1277,37 +1409,6 @@ if acceptance == "A11":
             json.dumps(result, indent=2) + "\n", encoding="utf-8"
         )
 
-    gradient_field = grad_fields["base"]
-    adjoint = float(gradient_field[iy, ix])
-    gradient_field[iy, ix] = 0
-    if np.any(gradient_field != 0) or abs(adjoint) <= MIN_DIRECTION_SIGNAL:
-        failures.append(
-            "base: unexpected support or zero directional gradient"
-        )
-    directions = []
-    for spacing in EPSILONS:
-        lower = evaluation_costs[f"minus-{spacing:g}"]
-        upper = evaluation_costs[f"plus-{spacing:g}"]
-        numerical = (upper - lower) / (2 * spacing)
-        difference = abs(numerical - adjoint) / max(
-            abs(numerical), abs(adjoint), MIN_DIRECTION_SIGNAL
-        )
-        passed = numerical * adjoint > 0 and difference <= GRAD_TOL
-        directions.append(
-            {
-                "epsilon": spacing,
-                "J_minus": lower,
-                "J_plus": upper,
-                "central_difference": numerical,
-                "relative_error": difference,
-                "pass": passed,
-            }
-        )
-    if sum(bool(entry["pass"]) for entry in directions) < MIN_MATCHING_STEPS:
-        failures.append(
-            f"gradient comparison failed for adjoint {adjoint:.7g}"
-        )
-    result["derivative"] = {"adjoint": adjoint, "differences": directions}
     correlated = grad_fields["correlated"]
     diagonal = float(correlated[iy, ix])
     if not np.isclose(

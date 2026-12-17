@@ -89,7 +89,7 @@ checkout_status="$(git --no-optional-locks status --porcelain=v1 --untracked-fil
 test -z "$checkout_status"
 ```
 
-确认 GNU make、gfortran/OpenMP、Perl、ecCodes（含样例和 `grib_api.mod`）、NetCDF-C/Fortran（含 `netcdf.mod`、`ncdump`）、BLAS/LAPACK、PROJ、bzip2、`envsubst` 和 GNU time 可用。按 `build/options.gnu` 核对编译器可见的 Fortran 模块及链接库。用 `gfortran --version`、`make --version`、`codes_info`、`nc-config --version`、`nf-config --version` 和 `"$GNU_TIME" --version` 记录环境。依赖缺失时在现有容器内补齐后重新检查。
+确认 GNU make、gfortran/OpenMP、Perl、ecCodes（含样例和 `grib_api.mod`）、NetCDF-C/Fortran（含 `netcdf.mod`、`ncdump`）、BLAS/LAPACK、PROJ、bzip2、`envsubst`、`taskset` 和 GNU time 可用。按 `build/options.gnu` 核对编译器可见的 Fortran 模块及链接库。用 `gfortran --version`、`make --version`、`codes_info`、`nc-config --version`、`nf-config --version` 和 `"$GNU_TIME" --version` 记录环境。依赖缺失时在现有容器内补齐后重新检查。
 
 在容器内复用已核验的私有 Python 环境和 GNU time。`PYTHON_BIN_DIR` 和 `GNU_TIME` 可由运行者指定为该环境的绝对路径。依赖包括 NumPy、pandas、xarray、netCDF4、SciPy、Rasterio、Shapely、pyproj、GeoPandas、Zarr v2 读取器和带 Blosc 的 numcodecs，以及预处理使用的 ecCodes Python 绑定。记录 `python --version`、`python -B -m pip freeze` 和 GRIB 工具所用的 ecCodes 版本。后续所有 `python` 命令在 `S` 根用同一解释器执行，保留断言。
 
@@ -100,20 +100,53 @@ test -x "$GNU_TIME"
 export PATH="$PYTHON_BIN_DIR:$PATH"
 unset PYTHONOPTIMIZE
 test "$(command -v python)" = "$PYTHON_BIN_DIR/python"
+```
+
+### 服务器 CPU 上限
+
+本任务在服务器上最多使用 **65 个逻辑 CPU**。从获准的私下交接读取 `SILAM_CPUSET`，填写本任务共用的 CPU 列表，支持逗号和闭区间。预处理、编译、运行和验收均在核实后的同一个 `taskset` 集合或其子集内执行。由执行者汇总同时运行的 OpenMP 线程、构建并发和 Python 工作进程等预算，合计不超过实际获准的 CPU 数及 65 的上限，并遵守容器 CPU 和内存限额。亲和性设置仅应用于任务专用 Bash 会话及其子进程，保留系统 cgroup 和其他任务的设置。
+
+在启动任何任务前，从已配置私有 Python 的专用 Bash 执行以下检查。短测的 OpenMP 配额为 4，OpenBLAS、BLIS、MKL 和 NumExpr 均限 1。正式运行若调整 OpenMP 线程数，同时调整 `OMP_NUM_THREADS` 和 `OMP_THREAD_LIMIT`，并复核合计预算。
+
+```bash
+export SILAM_CPUSET="${SILAM_CPUSET:?请从私下交接读取获准的 CPU 列表}"
+python -B - "$SILAM_CPUSET" <<'PY' || exit 1
+import os
+import sys
+
+requested = set()
+for entry in sys.argv[1].split(","):
+    first, separator, last = entry.partition("-")
+    lower = int(first)
+    upper = int(last) if separator else lower
+    if not 0 <= lower <= upper or upper - lower >= 65:
+        raise SystemExit("CPU 列表含无效区间，或单个区间超过 65 个 CPU")
+    requested.update(range(lower, upper + 1))
+if not 1 <= len(requested) <= 65 or not requested <= os.sched_getaffinity(0):
+    raise SystemExit("CPU 列表须含 1–65 个当前会话可用的逻辑 CPU")
+PY
+taskset -pc "$SILAM_CPUSET" "$BASHPID" || exit 1
+taskset -pc "$BASHPID"
+unset GOMP_CPU_AFFINITY OMP_PLACES
+export OMP_PROC_BIND=false OMP_NUM_THREADS=4 OMP_THREAD_LIMIT=4
+export OPENBLAS_NUM_THREADS=1 BLIS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1 NUMEXPR_MAX_THREADS=1
 "$GNU_TIME" --version
 python -B -m pip check
 python -B -c 'import eccodes, geopandas, netCDF4, numcodecs, numpy, pandas, pyproj, rasterio, scipy, shapely, xarray, zarr'
 ```
 
-由一位执行者创建 `R`，其他执行者直接加载已登记的 `RUN_ID` 和 `R`。`date` 仅用于新一轮。若 `mkdir "$R"` 发现冲突，先确认是否为同一轮交接，另一次运行使用新 `RUN_ID`。同一个 `S` 中串行构建。单进程 OpenMP 从 4 线程起步，在实测 CPU 和内存限额内执行。
+每个执行会话均先按交接核实自己的有效集合，从该会话启动命令。保留 `taskset -pc` 读到的实际亲和性与并发预算。在运行期间可对本任务的进程读取实际亲和性复核。
+
+由一位执行者创建 `R`，其他执行者直接加载已登记的 `RUN_ID` 和 `R`。`date` 仅用于新一轮。若 `mkdir "$R"` 发现冲突，先确认是否为同一轮交接，另一次运行使用新 `RUN_ID`。同一个 `S` 中串行构建。
 
 ```bash
 export RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 export R="$D/runs/$RUN_ID"
 mkdir "$R"
 mkdir "$R/2020" "$R/2021" "$R/checks"
+taskset -pc "$BASHPID" > "$R/cpu-affinity.txt"
 cd "$S"
-export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 "$GNU_TIME" -v -o "$R/build-resources.log" \
   make -C build SETUP=gnu BRANCH=bavaria RULES=full -j2 > "$R/build.log" 2>&1
 test -x "$BIN"
@@ -137,6 +170,7 @@ ln -sfn "$S/ini" "$R/toy/ini"
 mkdir "$R/toy/output"
 (
   cd "$R/toy"
+  taskset -pc "$BASHPID" > cpu-affinity.txt
   "$GNU_TIME" -v "$BIN" toypoint_mpi.control > run.log 2> resources.log
 )
 grep -F 'Serial version' "$R/toy/run.log"
@@ -253,6 +287,7 @@ sha256sum -c "$R/binary.sha256"
   test ! -e run.log && test ! -L run.log || exit 1
   test ! -e resources.log && test ! -L resources.log || exit 1
   set -C
+  taskset -pc "$BASHPID" > cpu-affinity.txt
   "$GNU_TIME" -v "$BIN" "$C/case.ctrl" > run.log 2> resources.log
 )
 ```
@@ -294,7 +329,7 @@ sha256sum -c "$R/binary.sha256"
 
 ## 6. 记录、冲突与恢复
 
-- 运行目录保留 `case.ctrl`、`source.ini`、所用输出清单和协方差、`run.log`、`resources.log`、SILAM 原生日志和 `manifest.json`。记录代码 SHA、`BIN` SHA256、环境和库版本、来源及输入哈希、网格、UTC、命令、返回码、起止时间、CPU、内存、网络传输字节、输出清单和校验值、通过或失败原因。`$R/checks/<ID>/` 下保留验收命令、阈值、关键实测值、实际结果与审核者。数据、日志、输出及凭据只留在受限运行环境。
+- 运行目录保留 `case.ctrl`、`source.ini`、所用输出清单和协方差、`run.log`、`resources.log`、`cpu-affinity.txt`、SILAM 原生日志和 `manifest.json`。记录代码 SHA、`BIN` SHA256、环境和库版本、来源及输入哈希、网格、UTC、命令、返回码、起止时间、实际 CPU 亲和性、并发线程预算、内存、网络传输字节、输出清单和校验值、通过或失败原因。`$R/checks/<ID>/` 下保留验收命令、阈值、关键实测值、实际结果与审核者。数据、日志、输出及凭据只留在受限运行环境。
 - 使用 `sha256sum` 生成列表，重用前以 `sha256sum -c` 复核，检查制作该输入的代码 SHA、网格、时段和数据版本。ERA5 只在对象版本、字节范围和分区校验一致时续传，破损或缺项分区在独立位置重取验证。保留失败现场，在新检查目录或新 `RUN_ID` 中重跑，避免混入旧输出或已带 `pollen_total` 的重启状态。遇目录冲突、版本不同步或缺失证据先停对应任务。环境发生调整时，在交付中提示同步维护 Dockerfile。
 
 ## 参考资料与归属

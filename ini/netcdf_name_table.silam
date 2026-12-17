@@ -1333,6 +1333,28 @@ LIST = IS4FIRES_v3_0km
 END_LIST = IS4FIRES_v3_0km
 
 
+LIST = birch_mask
+
+     title   = birch_mask
+     dim     = lon  x  lon  *
+     dim     = lat  y  lat  *
+     dim     = time t  time *
+     var     = birch_fraction emis_mask SURFACE_LEVEL -1 POLLEN_BIRCH 22e-6 -1 1 0
+
+END_LIST = birch_mask
+
+
+LIST = birch_corr
+
+     title   = birch_corr
+     dim     = lon  x  lon  *
+     dim     = lat  y  lat  *
+     dim     = time t  time *
+     var     = pollen_corr pollen_correction SURFACE_LEVEL -1 POLLEN_BIRCH 22e-6 -1 1 0
+
+END_LIST = birch_corr
+
+
 END_NETCDF_NAME_TABLE
 
 

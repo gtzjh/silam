@@ -66,7 +66,7 @@ else:
     daily_values["DEALTO"][29] = None  # 29 valid days
     daily_values["DEBIED"][4] = 0  # four positive days
     daily_values["DEFEUC"] = [2, 2, 0, 0] + [1] * 26 + [None] * 83
-    daily_values["DEMARK"] = [1] * 30 + [None] * 83  # constant observed pairs
+    daily_values["DEMARK"] = [0.1] * 30 + [None] * 83  # constant observed pairs
     daily_values["DEMUST"] = [1, 2, 3, 4, 5, 6] + [None] * 107
     daily_values["DEOBER"] = [1] * 113
     daily_values["DEUFS"] = [1, 2] + [None, 3] * 28 + [None] * 55

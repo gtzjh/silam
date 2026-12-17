@@ -66,7 +66,11 @@ for scenario, year, expected, error in [
     ("class_and_seam", 2020, [0.2, 0.1], None),
     ("other_year", 2021, [0.1, 0.2], None),
     ("changed_probability", 2020, [0.2, 0.1], None),
+    ("known_nonforest", 2020, [0.2, 0.1], None),
     ("unknown_nodata", 2020, None, "nodata"),
+    ("unknown_forest", 2020, None, "nodata"),
+    ("unknown_cloud", 2020, None, "nodata"),
+    ("seam_cut", 2020, None, None),
     ("conflicting_duplicate", 2020, None, "conflict"),
     ("wrong_year", 2020, None, "year"),
 ]:
@@ -77,8 +81,14 @@ for scenario, year, expected, error in [
     analysis.mkdir(parents=True)
     static = root / "inputs" / "static"
     static.mkdir(parents=True)
+    fixture_state = state
+    if scenario == "seam_cut":
+        fixture_state = shapely.transform(
+            shapely.segmentize(box(11.9996, 48.77, 12.0004, 48.78), 0.00005),
+            project.transform, interleaved=False,
+        )
     gpd.GeoDataFrame(
-        {"AGS": ["09"]}, geometry=[state], crs=3035
+        {"AGS": ["09"]}, geometry=[fixture_state], crs=3035
     ).to_file(static / "bayern.gpkg", driver="GPKG", index=False)
 
     records = []
@@ -99,8 +109,27 @@ for scenario, year, expected, error in [
         birch_on_north = (zone == 32) == (year == 2020)
         labels = np.where(above_center == birch_on_north, 2, 0).astype("int16")
         labels = np.broadcast_to(labels[:, None], (height, width)).copy()
-        if scenario == "unknown_nodata" and zone == 32:
+        if zone == 32 and scenario in ("known_nonforest", "unknown_forest", "unknown_cloud"):
+            original_lulc = np.where(labels == 2, 2, 5).astype("uint8")
+            if scenario == "known_nonforest":
+                original_lulc[:, :width // 2][labels[:, :width // 2] == 0] = 11
+            if scenario == "unknown_cloud":
+                original_lulc[labels == 2] = 10
+            if name == "west.tif":
+                lulc = mapping / "LULC" / f"32U_{year}.tif"
+                lulc.parent.mkdir()
+                with rasterio.open(
+                    lulc, "w", driver="GTiff", width=width, height=height, count=1,
+                    dtype="uint8", crs=f"EPSG:{epsg}", nodata=0,
+                    transform=from_origin(west, north, 10, 10), compress="deflate",
+                ) as land_cover:
+                    land_cover.write(original_lulc, 1)
+        if zone == 32 and scenario in ("unknown_nodata", "unknown_forest", "unknown_cloud"):
             labels[labels == 2] = -32768
+        if zone == 32 and scenario == "known_nonforest":
+            labels[labels == 0] = -32768
+        if scenario == "seam_cut":
+            labels.fill(2 if zone == 32 else 0)
         if scenario == "conflicting_duplicate" and name == "west-copy.tif":
             labels = np.where(labels == 2, 0, 2).astype("int16")
 
@@ -127,7 +156,9 @@ for scenario, year, expected, error in [
                             probability.fill(5000)
                     probability[labels == -32768] = -32768
                     tile.write(probability, band)
-            tile.update_tags(source_tile_path=path.relative_to(fixture_images).as_posix())
+            tile.update_tags(
+                model_group="tree", source_tile_path=path.relative_to(fixture_images).as_posix()
+            )
         tile_year = str(year)
         if scenario == "wrong_year" and name == "west.tif":
             tile_year = "2021"
@@ -160,17 +191,38 @@ for scenario, year, expected, error in [
     with Dataset(output / "mask.nc") as nc:
         birch = np.asarray(nc["birch_fraction"][0])
         state_fraction = np.asarray(nc["state_fraction"][0])
+    if scenario == "seam_cut":
+        cell_fractions = shapely.area(shapely.intersection(grid, fixture_state)) / areas
+        np.testing.assert_allclose(state_fraction, cell_fractions, atol=1e-8, rtol=0)
+        cell_fractions[:, columns[1]:] = 0
+        np.testing.assert_allclose(birch, cell_fractions, atol=1e-8, rtol=0)
+        assert np.any(birch > 0)
+        print("seam_cut: pixel footprints clipped along 12°E")
+        continue
     np.testing.assert_allclose(birch[row, list(columns)], expected, atol=1e-6, rtol=0)
     np.testing.assert_allclose(state_fraction[row, list(columns)], 0.3, atol=1e-6, rtol=0)
     assert np.count_nonzero(birch) == 2, f"{scenario}: nonzero source outside test state"
     assert np.count_nonzero(state_fraction) == 2, f"{scenario}: wrong state clipping"
+    if scenario == "known_nonforest":
+        with (output / "tiles.csv").open(encoding="utf-8", newline="") as stream:
+            documented = list(csv.DictReader(stream))
+        assert math.fsum(float(tile["known_nodata_area_m2"]) for tile in documented) > 0
+        assert math.fsum(float(tile["unknown_nodata_area_m2"]) for tile in documented) == 0
     synthetic[scenario] = birch
     print(f"{scenario} {year}: {birch[row, list(columns)].tolist()}")
 
 np.testing.assert_array_equal(synthetic["class_and_seam"], synthetic["changed_probability"])
+np.testing.assert_array_equal(synthetic["class_and_seam"], synthetic["known_nonforest"])
 assert not np.array_equal(synthetic["class_and_seam"], synthetic["other_year"])
 print("A6 synthetic checks passed", flush=True)
 
+boundary = data / "inputs" / "static" / "bayern.gpkg"
+if not boundary.is_file():
+    sys.exit(f"BLOCKED A6: missing {boundary}")
+state_polygons = gpd.read_file(boundary)
+assert state_polygons.crs.to_epsg() == 3035 and state_polygons.is_valid.all()
+state = shapely.union_all(state_polygons.geometry.to_numpy())
+expected_state = shapely.area(shapely.intersection(grid, state)) / areas
 for year in (2020, 2021):
     output = data / "inputs" / "birch" / str(year)
     mask = output / "mask.nc"
@@ -197,6 +249,7 @@ for year in (2020, 2021):
     assert np.isfinite(birch).all() and np.isfinite(state_fraction).all(), year
     assert ((0 <= birch) & (birch <= state_fraction) & (state_fraction <= 1)).all(), year
     assert np.count_nonzero(birch[state_fraction == 0]) == 0, year
+    np.testing.assert_allclose(state_fraction, expected_state, atol=1e-6, rtol=0)
     with tile_log.open(encoding="utf-8", newline="") as stream:
         tiles = list(csv.DictReader(stream))
     assert tiles and all(int(tile["year"]) == year for tile in tiles), year

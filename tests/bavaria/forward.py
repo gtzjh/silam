@@ -138,7 +138,7 @@ for year, experiment in product(typed_years, ("EXP1", "EXP3")):
         "allow_zero_forecast_length": "YES",
         "lateral_boundary_type": "ZERO",
         "top_boundary_type": "ZERO",
-        "wind_diagnostics": "hardtop",
+        "wind_diagnostics": "topdown",
         "x_divisions": "1",
         "y_divisions": "1",
         "use_mpiio": "NO",

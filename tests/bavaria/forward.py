@@ -368,6 +368,8 @@ pilot_samples_at = {start + i * clock_step for i in (1, 12, 24)}
 hybrid_coefficients = np.empty(0, dtype=np.float64)
 pv_hash = None
 L137_COEFFICIENTS = 276
+HYBRID_A_LOG_TOLERANCE = 0.02
+HYBRID_B_LOG_TOLERANCE = 2e-7
 for stamp, suffix in product(pilot_hours, ("ml", "sfc")):
     path = pilot_path / f"{stamp:%Y%m%d%H}.{suffix}"
     if not path.is_file():
@@ -599,7 +601,18 @@ details: dict[str, object] = {
     "python": sys.version,
     "eccodes": eccodes.codes_get_api_version(),
     "network_response_bytes": 0,
-    "threads": os.environ.get("OMP_NUM_THREADS"),
+    "logical_cpu_affinity": sorted(os.sched_getaffinity(0)),
+    "thread_limits": {
+        name: os.environ.get(name)
+        for name in (
+            "OMP_NUM_THREADS",
+            "OMP_THREAD_LIMIT",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+        )
+    },
+    "status": "RUNNING",
 }
 manifest_path = evidence / "manifest.json"
 manifest_path.write_text(
@@ -763,12 +776,108 @@ for role, meteo in cases.items():
         simulation = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
             command, cwd=case, stdout=stdout, stderr=stderr, check=False
         )
+    run_log = (case / "run.log").read_text(encoding="utf-8", errors="replace")
+    native_names = re.findall(
+        r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)",
+        run_log,
+    )
+    native_files = [case / name.strip() for name in native_names]
+    if not native_files:
+        native_files = sorted(case.rglob("run_*.tmp.log"))
+    native_path = native_files[0] if len(native_files) == 1 else None
+    top_pressure = re.search(
+        rf"Std pr at domain top \(init_wind_diag\)\s+({MASS_NUMBER})",
+        run_log,
+    )
+    error_lines = re.findall(
+        r"(?m)^[ \t]*((?:Error|Place of error):[^\n]+)",
+        run_log,
+    )
+
+    # Native diagnostics report both the full and the retained profiles.
+    # Their L137 numbers need not have the same upper limit.
+    layer_evidence = {}
+    layer_errors = []
+    hybrid_row = re.compile(
+        rf"Hybrid level number, coefficient a, b, stdpressure:"
+        rf"\s*(\d+)\s+({MASS_NUMBER})\s+({MASS_NUMBER})"
+        rf"\s+({MASS_NUMBER})"
+    )
+    expected_original = list(range(137, 60, -1))
+    for section, header in (
+        ("source", r"METEO VERTICAL final:"),
+        ("model", r"=+ METEO VERTICAL =+"),
+    ):
+        listing = re.search(
+            rf"(?m)^[ \t]*{header}[ \t]*\n"
+            rf"[ \t]*(\d+) hybrid levels[ \t]*\n"
+            rf"((?:[ \t]*Hybrid level number[^\n]*\n)+)",
+            run_log,
+        )
+        if listing is None:
+            layer_errors.append(f"missing native {section} hybrid report")
+            continue
+        count = int(listing[1])
+        rows = hybrid_row.findall(listing[2])
+        layer_numbers = [int(row[0]) for row in rows]
+        layer_evidence[section] = {
+            "count": count,
+            "level_numbers": layer_numbers,
+        }
+        expected_section = (
+            expected_original
+            if section == "source"
+            else expected_original[:count]
+        )
+        if (
+            layer_numbers != expected_section
+            or len(rows) != count
+            or count < len(levels)
+        ):
+            layer_errors.append(
+                f"{section} reported {count} levels with sequence "
+                f"{layer_numbers}, expected {expected_section}"
+            )
+            continue
+        for side, row in (("bottom", rows[0]), ("top", rows[-1])):
+            level = int(row[0])
+            a, b, pressure = map(float, row[1:])
+            half_count = L137_COEFFICIENTS // 2
+            a_ref = hybrid_coefficients[level - 1 : level + 1].mean()
+            b_ref = hybrid_coefficients[
+                half_count + level - 1 : half_count + level + 1
+            ].mean()
+            layer_evidence[section][side] = {
+                "level": level,
+                "a": a,
+                "b": b,
+                "standard_pressure_pa": pressure,
+                "raw_a": float(a_ref),
+                "raw_b": float(b_ref),
+            }
+            if (
+                abs(a - a_ref) > HYBRID_A_LOG_TOLERANCE
+                or abs(b - b_ref) > HYBRID_B_LOG_TOLERANCE
+            ):
+                layer_errors.append(
+                    f"{section} L{level} A/B coefficients differ"
+                )
+
     case_results[role] = {
         **case_results[role],
         "exit": simulation.returncode,
         "finished": datetime.now(timezone.utc).isoformat(),
+        "native_log": str(native_path) if native_path else None,
+        "standard_top_pressure_pa": (
+            float(top_pressure[1]) if top_pressure else None
+        ),
+        "model_errors": error_lines,
+        "meteorology_model_vertical": layer_evidence,
+        "meteorology_vertical_errors": layer_errors,
     }
     details["cases"] = case_results
+    if simulation.returncode:
+        details["status"] = "BLOCKED"
     manifest_path.write_text(
         json.dumps(details, indent=2) + "\n", encoding="utf-8"
     )
@@ -778,40 +887,18 @@ for role, meteo in cases.items():
             f" see {case / 'run.log'}"
         )
         raise AssertionError(message)
-
-    run_log = (case / "run.log").read_text(encoding="utf-8", errors="replace")
-    native = re.findall(r"(?m)^\s*Log file:\s*([^\n]+)", run_log)
-    if len(native) != 1:
+    if native_path is None or len(native_names) != 1:
         message = f"{role}: no unique completed SILAM native log"
         raise AssertionError(message)
-    native_path = case / native[0].strip()
+    if layer_errors:
+        message = f"BLOCKED {role}: {'; '.join(layer_errors)}"
+        raise AssertionError(message)
     native_log = native_path.read_text(encoding="utf-8", errors="replace")
     if (
         "In run_dispersion, before loop forward" not in native_log
         or "In run_dispersion, after loop forward" not in native_log
     ):
         message = f"{role}: native forward start/end markers missing"
-        raise AssertionError(message)
-    # Native metadata records the vertical SILAM actually configured.
-    vertical = re.search(
-        r"(?ms)^ *=+ METEO VERTICAL =+\s*(.*?)^ *[-]{8,}",
-        native_log,
-    )
-    if vertical is None:
-        message = f"BLOCKED {role}: no native meteorology vertical report"
-        raise AssertionError(message)
-    vertical_description = vertical[1]
-    hybrid_boundaries = re.findall(
-        r"Layer btw 2 hybrid: nbr, a, b, stdpress:\s*(\d+)",
-        vertical_description,
-    )
-    hybrid_centres = re.findall(
-        r"Hybrid level number[^:]*:\s*(\d+)",
-        vertical_description,
-    )
-    reported_layers = list(map(int, hybrid_centres or hybrid_boundaries))
-    if not reported_layers:
-        message = f"BLOCKED {role}: no reported hybrid levels"
         raise AssertionError(message)
 
     balances = []
@@ -1132,7 +1219,6 @@ for role, meteo in cases.items():
         "faces": {key: val.tolist() for key, val in face_numbers.items()},
         "meteorology": meteo_samples,
         "meteorology_model_temperature": temperature_samples,
-        "meteorology_model_vertical": reported_layers,
         "peak_downwind": peak_downwind,
     }
     case_results[role] = measured

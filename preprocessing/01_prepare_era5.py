@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
 from itertools import product
@@ -21,6 +22,8 @@ import eccodes
 from numcodecs import Blosc, get_codec
 import numpy as np
 import urllib3
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
+from urllib3.util import Retry
 import zarr
 
 
@@ -30,6 +33,8 @@ parser.add_argument("--mode", choices=("pilot", "season"), required=True)
 parser.add_argument("--root", type=Path, required=True)
 args = parser.parse_args()
 began = time.monotonic()
+attempt_id = str(time.time_ns())
+converter_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 one_hour = timedelta(hours=1)
 if args.mode == "pilot":
@@ -143,9 +148,13 @@ if manifest_path.exists():
         or old["mode"] != args.mode
         or old["source_root"] != source_root
         or old["stored_times"] != iso_times
+        or old.get("converter_sha256") != converter_sha256
         or set(old["files"]) != expected
     ):
         raise SystemExit(f"{args.year}: incompatible ERA5 manifest {manifest_path}")
+    with (output / old["range_log"]).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != old["range_log_sha256"]:
+            raise SystemExit(f"{args.year}: damaged range ledger in {output}")
     for filename, record in old["files"].items():
         path = output / filename
         if not path.is_file() or path.stat().st_size != record["bytes"]:
@@ -161,6 +170,7 @@ checkpoint = output / ".hours"
 checkpoint.mkdir(exist_ok=True)
 preflight_receipts = []
 source_metadata = {}
+metadata_sha256 = {}
 indexes = {}
 groups = {}
 coefficients = None
@@ -170,7 +180,10 @@ if not local_root:
         maxsize=workers,
         block=True,
         timeout=urllib3.Timeout(connect=12, read=30),
-        retries=False,
+        retries=Retry(
+            total=2, connect=2, read=0, redirect=0, status=0, other=0,
+            respect_retry_after_header=False,
+        ),
     )
     gcs_proxy = None if proxy_bypass("storage.googleapis.com") else getproxies().get("https")
     http = (
@@ -211,6 +224,7 @@ for suffix, (store, fields) in stores.items():
             )
     metadata = json.loads(metadata_raw)["metadata"]
     source_metadata[suffix] = metadata
+    metadata_sha256[suffix] = hashlib.sha256(metadata_raw).hexdigest()
     valid = metadata[".zattrs"]
     try:
         first = datetime.fromisoformat(valid["valid_time_start"].removesuffix("Z"))
@@ -346,11 +360,43 @@ for suffix, (store, fields) in stores.items():
         ):
             raise SystemExit(f"{args.year}: {store}/{name} cannot be safely read by subchunk ranges")
 
+source_contract = {
+    "root": source_root,
+    "converter_sha256": converter_sha256,
+    "l137_float32_sha256": pv_sha256,
+    "stored_times": iso_times,
+    "selection": {
+        suffix: {axis: index.tolist() for axis, index in coords.items()}
+        for suffix, coords in indexes.items()
+    },
+    "array_metadata": {
+        suffix: {
+            name: [
+                source_metadata[suffix][f"{name}/.zarray"],
+                source_metadata[suffix][f"{name}/.zattrs"].get("units"),
+            ]
+            for name in (*fields, *indexes[suffix])
+        }
+        for suffix, (_, fields) in stores.items()
+    },
+}
+source_fingerprint = hashlib.sha256(
+    json.dumps(source_contract, sort_keys=True, separators=(",", ":")).encode("utf-8")
+).hexdigest()
+for path in checkpoint.glob("[0-9]*/record.json"):
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if record.get("source_fingerprint") != source_fingerprint:
+        raise SystemExit(f"{args.year}: source coordinates, arrays or converter changed since {path}")
+
 with tempfile.NamedTemporaryFile(
     dir=checkpoint, prefix="preflight-", suffix=".jsonl", delete=False, mode="w", encoding="utf-8"
 ) as preflight:
     for receipt in preflight_receipts:
         preflight.write(json.dumps(receipt, separators=(",", ":")) + "\n")
+    preflight.write(
+        json.dumps(dict(kind="attempt", attempt=attempt_id, bytes=0, elapsed=time.monotonic() - began))
+        + "\n"
+    )
 
 grid = {
     "Ni": len(longitudes),
@@ -398,6 +444,7 @@ for suffix, (_, fields) in stores.items():
 files = {}
 receipt_paths = []
 repeat = None
+attempt_elapsed = {}
 with ThreadPoolExecutor(max_workers=workers) as executor:
     for hour_index, (stamp, label) in enumerate(zip(stamps, labels)):
         saved = checkpoint / label
@@ -449,7 +496,7 @@ with ThreadPoolExecutor(max_workers=workers) as executor:
             hour_repeat = None
             repeat_receipts = []
             repeat_request = None
-            with (staged / "ranges.jsonl").open("w", encoding="utf-8") as ledger:
+            with (staged / "ranges.jsonl").open("w", encoding="utf-8", buffering=1) as ledger:
                 for phase in ("header", "index", "blocks"):
                     requests = []
                     for tile in tiles:
@@ -507,61 +554,102 @@ with ThreadPoolExecutor(max_workers=workers) as executor:
                     for start_index in range(0, len(requests), workers):
                         batch = requests[start_index : start_index + workers]
                         futures = []
+                        http_requests = []
                         for tile, first, last, _ in batch:
                             generation = tile.get("generation")
                             url = tile["url"] if generation is None else f"{tile['url']}?generation={generation}"
-                            futures.append(
-                                executor.submit(
-                                    http.request,
-                                    "GET",
-                                    url,
-                                    headers={
-                                        "Range": f"bytes={first}-{last}",
-                                        "Accept-Encoding": "identity",
-                                    },
-                                    preload_content=False,
-                                )
+                            parameters = dict(
+                                method="GET",
+                                url=url,
+                                headers={"Range": f"bytes={first}-{last}", "Accept-Encoding": "identity"},
+                                preload_content=False,
                             )
-                        for request, future in zip(batch, futures):
+                            http_requests.append(parameters)
+                            futures.append(executor.submit(http.request, **parameters))
+                        for request, future, parameters in zip(batch, futures, http_requests):
                             tile, first, last, blocks = request
                             object_name = tile["object"]
-                            with future.result() as response:
-                                content_range = response.headers.get("Content-Range", "")
-                                response_generation = response.headers.get("x-goog-generation")
-                                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
-                                if (
-                                    response.status != 206
-                                    or match is None
-                                    or (int(match[1]), int(match[2])) != (first, last)
-                                    or last >= int(match[3])
-                                    or response.headers.get("Content-Encoding", "identity") != "identity"
-                                    or not response_generation
-                                ):
+                            response = future.result()
+                            for attempt in range(3):
+                                payload = None
+                                with response:
+                                    content_range = response.headers.get("Content-Range", "")
+                                    response_generation = response.headers.get("x-goog-generation")
+                                    retry_after = response.headers.get("Retry-After", "")
+                                    retry_status = response.status in {408, 429, 500, 502, 503, 504}
+                                    if not retry_status:
+                                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+                                        if (
+                                            response.status != 206
+                                            or match is None
+                                            or (int(match[1]), int(match[2])) != (first, last)
+                                            or last >= int(match[3])
+                                            or response.headers.get("Content-Encoding", "identity") != "identity"
+                                            or not response_generation
+                                        ):
+                                            raise SystemExit(
+                                                f"{label}: invalid range response for {object_name} "
+                                                f"bytes={first}-{last}: HTTP {response.status}, "
+                                                f"Content-Range={content_range!r}"
+                                            )
+                                        object_size = int(match[3])
+                                        if (
+                                            tile.get("generation", response_generation) != response_generation
+                                            or tile.get("object_size", object_size) != object_size
+                                        ):
+                                            raise SystemExit(f"{label}: {object_name} changed during regional read")
+                                    limit = 65536 if retry_status else last - first + 2
+                                    try:
+                                        body = response.read(limit, decode_content=False)
+                                    except (ReadTimeoutError, ProtocolError):
+                                        body = b""
+                                    if not retry_status and len(body) == last - first + 1:
+                                        payload = body
+                                        receipt = {
+                                            "kind": "data",
+                                            "object": object_name,
+                                            "generation": response_generation,
+                                            "status": response.status,
+                                            "range": [first, last],
+                                            "content_range": content_range,
+                                            "object_bytes": object_size,
+                                            "bytes": len(payload),
+                                            "sha256": hashlib.sha256(payload).hexdigest(),
+                                        }
+                                    else:
+                                        receipt = {
+                                            "kind": "failed_range",
+                                            "object": object_name,
+                                            "generation": response_generation,
+                                            "status": response.status,
+                                            "range": [first, last],
+                                            "content_range": content_range,
+                                            "bytes": max(len(body), response.tell()),
+                                        }
+                                    receipt.update(attempt=attempt_id, elapsed=time.monotonic() - began)
+                                    ledger.write(json.dumps(receipt, separators=(",", ":")) + "\n")
+                                response.release_conn()
+                                if payload is not None:
+                                    break
+                                if attempt == 2:
                                     raise SystemExit(
-                                        f"{label}: invalid range response for {object_name} bytes={first}-{last}: "
-                                        f"HTTP {response.status}, Content-Range={content_range!r}"
+                                        f"{label}: {object_name} bytes={first}-{last} failed after three HTTP responses"
                                     )
-                                object_size = int(match[3])
-                                if (
-                                    tile.get("generation", response_generation) != response_generation
-                                    or tile.get("object_size", object_size) != object_size
-                                ):
-                                    raise SystemExit(f"{label}: {object_name} changed during regional read")
-                                payload = response.read(last - first + 2, decode_content=False)
-                                if len(payload) != last - first + 1:
-                                    raise SystemExit(f"{label}: short or oversized range response from {object_name}")
-                                receipt = {
-                                    "kind": "data",
-                                    "object": object_name,
-                                    "generation": response_generation,
-                                    "status": response.status,
-                                    "range": [first, last],
-                                    "content_range": content_range,
-                                    "object_bytes": object_size,
-                                    "bytes": len(payload),
-                                    "sha256": hashlib.sha256(payload).hexdigest(),
-                                }
-                                ledger.write(json.dumps(receipt, separators=(",", ":")) + "\n")
+                                delay = 0
+                                if retry_after.isdecimal():
+                                    delay = int(retry_after)
+                                elif retry_after:
+                                    try:
+                                        delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
+                                    except (TypeError, ValueError, OverflowError):
+                                        raise SystemExit(f"{label}: invalid Retry-After for {object_name}")
+                                if delay > 60:
+                                    raise SystemExit(
+                                        f"{label}: {object_name} requested Retry-After={retry_after}; "
+                                        "resume after that interval"
+                                    )
+                                time.sleep(max(2 ** attempt, delay))
+                                response = http.request(**parameters)
                             if phase == "header":
                                 header = struct.unpack("<4B3I", payload)
                                 version, _, flags, item_size, total, block_size, compressed = header
@@ -605,14 +693,15 @@ with ThreadPoolExecutor(max_workers=workers) as executor:
                                     repeat_receipts.append(receipt)
 
             if repeat_request is not None:
-                if len(repeat_receipts) != 2 or repeat_receipts[0] != repeat_receipts[1]:
+                digests = [item["sha256"] for item in repeat_receipts]
+                if len(digests) != 2 or digests[0] != digests[1]:
                     raise SystemExit(f"{label}: repeated GCS byte range changed")
                 original = repeat_receipts[0]
                 hour_repeat = {
                     "object": original["object"],
                     "generation": original["generation"],
                     "range": original["range"],
-                    "sha256": [item["sha256"] for item in repeat_receipts],
+                    "sha256": digests,
                 }
             for tile in tiles:
                 arrays[tile["name"]][np.ix_(*tile["positions"])] = tile["values"]
@@ -641,9 +730,20 @@ with ThreadPoolExecutor(max_workers=workers) as executor:
                 with path.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 hour_files[filename] = {"bytes": path.stat().st_size, "sha256": digest}
+            with (staged / "ranges.jsonl").open("rb") as stream:
+                receipt_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
             (staged / "record.json").write_text(
                 json.dumps(
-                    dict(source_root=source_root, hour=label, files=hour_files, repeat=hour_repeat)
+                    dict(
+                        source_fingerprint=source_fingerprint,
+                        metadata_sha256=metadata_sha256,
+                        range_log_sha256=receipt_sha256,
+                        attempt=attempt_id,
+                        elapsed=time.monotonic() - began,
+                        hour=label,
+                        files=hour_files,
+                        repeat=hour_repeat,
+                    )
                 ) + "\n",
                 encoding="utf-8",
             )
@@ -652,11 +752,15 @@ with ThreadPoolExecutor(max_workers=workers) as executor:
 
         record = json.loads((saved / "record.json").read_text(encoding="utf-8"))
         if (
-            record["source_root"] != source_root
+            record["source_fingerprint"] != source_fingerprint
             or record["hour"] != label
             or set(record["files"]) != {f"{label}.{suffix}" for suffix in stores}
         ):
             raise SystemExit(f"{label}: incompatible checkpoint {saved}")
+        receipt_path = saved / "ranges.jsonl"
+        with receipt_path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != record["range_log_sha256"]:
+                raise SystemExit(f"{label}: checkpoint range ledger checksum mismatch")
         for filename, item in record["files"].items():
             prepared = saved / filename
             published = output / filename
@@ -673,7 +777,10 @@ with ThreadPoolExecutor(max_workers=workers) as executor:
             files[filename] = item
         if record["repeat"] is not None:
             repeat = record["repeat"]
-        receipt_paths.append(saved / "ranges.jsonl")
+        attempt_elapsed[record["attempt"]] = max(
+            attempt_elapsed.get(record["attempt"], 0), record["elapsed"]
+        )
+        receipt_paths.append(receipt_path)
 
 for message in templates.values():
     eccodes.codes_release(message)
@@ -684,16 +791,33 @@ if {path.name for path in output.iterdir() if path.suffix in {".ml", ".sfc"}} !=
     raise SystemExit(f"{args.year}: published ERA5 filenames differ from the requested hours")
 
 network_bytes = 0
+network_bytes_is_lower_bound = False
 range_log = "ranges.jsonl"
 with tempfile.NamedTemporaryFile(
     dir=output, prefix=".ranges-", delete=False, mode="w", encoding="utf-8"
 ) as log:
-    for path in [*sorted(checkpoint.glob("preflight-*.jsonl")), *receipt_paths]:
+    for path in [
+        *sorted(checkpoint.glob("preflight-*.jsonl")),
+        *sorted(checkpoint.glob(".stage-*/ranges.jsonl")),
+        *receipt_paths,
+    ]:
         with path.open(encoding="utf-8") as records:
             for line in records:
-                network_bytes += json.loads(line)["bytes"]
-                log.write(line)
+                receipt = json.loads(line)
+                network_bytes += receipt["bytes"]
+                if "attempt" in receipt:
+                    identity = receipt["attempt"]
+                    attempt_elapsed[identity] = max(
+                        attempt_elapsed.get(identity, 0), receipt["elapsed"]
+                    )
+                if path.parent.name.startswith(".stage-"):
+                    receipt["kind"] = "abandoned_" + receipt["kind"]
+                if receipt["kind"].startswith("abandoned_") or receipt["kind"] == "failed_range":
+                    network_bytes_is_lower_bound = True
+                log.write(json.dumps(receipt, separators=(",", ":")) + "\n")
 Path(log.name).replace(output / range_log)
+with (output / range_log).open("rb") as log:
+    range_log_sha256 = hashlib.file_digest(log, "sha256").hexdigest()
 
 allocated_bytes = 0
 inodes = set()
@@ -704,7 +828,8 @@ for directory, _, names in os.walk(output):
         if inode not in inodes:
             inodes.add(inode)
             allocated_bytes += info.st_blocks * 512
-wall_seconds = time.monotonic() - began
+attempt_elapsed[attempt_id] = time.monotonic() - began
+wall_seconds = sum(attempt_elapsed.values())
 two_season_times = sum(
     (datetime(year, 7, 4) - datetime(year, 2, 27)) // one_hour + 2 for year in (2020, 2021)
 )
@@ -722,16 +847,23 @@ manifest = {
     "model_fields": list(model_fields),
     "surface_fields": list(surface_fields),
     "l137_float32_sha256": pv_sha256,
+    "converter_sha256": converter_sha256,
+    "source_fingerprint": source_fingerprint,
+    "metadata_sha256": metadata_sha256,
     "backend": backend,
     "source_root": source_root,
     "range_log": range_log,
+    "range_log_sha256": range_log_sha256,
     "repeat": repeat,
     "files": files,
     "resources": {
         "network_response_bytes": network_bytes,
+        "network_response_bytes_is_lower_bound": network_bytes_is_lower_bound,
         "peak_disk_bytes": allocated_bytes,
         "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
         "wall_seconds": wall_seconds,
+        "attempt_wall_seconds": attempt_elapsed,
+        "wall_seconds_is_lower_bound": len(attempt_elapsed) > 1,
         "projected_two_season_network_bytes": round(network_bytes * projection),
         "projected_two_season_disk_bytes": round(allocated_bytes * projection),
         "projected_two_season_wall_seconds": wall_seconds * projection,

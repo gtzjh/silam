@@ -233,6 +233,9 @@ for stamp, label in zip(hours, hour_labels):
                                 rtol=0,
                                 atol=0.0001,
                             )
+                            assert hashlib.sha256(np.asarray(pv, dtype="<f4").tobytes()).hexdigest() == (
+                                "a767c2208bf3f831f2b69ec7a2553f1cd5c918ebaa47205f44b3fd311c3e9d17"
+                            ), key
                         else:
                             np.testing.assert_array_equal(coefficients, pv)
                         if args.acceptance == "A3" and param == 131:
@@ -291,10 +294,15 @@ if args.acceptance == "A3":
             check=True,
         )
     before = manifest["files"]
+    shutil.copy2(manifest_path, check / "manifest.before-resume.json")
+    manifest_path.unlink()
+    resume_file = era5 / "2020030100.sfc"
+    resume_file.unlink()
     result = subprocess.run(command, env=environment, capture_output=True, text=True)
     (check / "resume.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["files"] == before
+    assert hashlib.sha256(resume_file.read_bytes()).hexdigest() == before[resume_file.name]["sha256"]
 
     missing_fixture = check / "arco_missing_70"
     shutil.copytree(fixture, missing_fixture)
@@ -356,6 +364,8 @@ else:
     object_ranges = {}
     receipts = era5 / manifest["range_log"]
     assert receipts.is_file(), f"BLOCKED: missing {receipts}"
+    with receipts.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == manifest["range_log_sha256"]
     with receipts.open(encoding="utf-8") as stream:
         for line in stream:
             receipt = json.loads(line)
@@ -378,6 +388,11 @@ else:
                     repeats.append(receipt["sha256"])
     assert chunk_count > 0 and len(repeats) == 2 and repeats == repeat["sha256"], repeats
     assert byte_count == resources["network_response_bytes"], (byte_count, resources)
+    total_hours = 3072 + 3048 + 4
+    projection = total_hours / len(hours)
+    assert resources["projected_two_season_network_bytes"] == round(byte_count * projection)
+    assert resources["projected_two_season_disk_bytes"] == round(resources["peak_disk_bytes"] * projection)
+    assert abs(resources["projected_two_season_wall_seconds"] - resources["wall_seconds"] * projection) < 0.001
     for object_key, ranges in object_ranges.items():
         end = -1
         covered = 0

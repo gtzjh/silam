@@ -8,6 +8,7 @@
 
 日常开发在宿主机中直接配置环境，不使用容器，不修改 `Dockerfile`
 在远程服务器容器上运行模拟，直接在远程服务器容器上调整环境，尽量不重新拉取容器
+使用 conda 管理 python 环境并运行`pre-commit`，详见：`environment.yml`，conda环境名为 `silam`
 
 容器是为了：
 

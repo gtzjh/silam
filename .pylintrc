@@ -1,0 +1,125 @@
+[MAIN]
+load-plugins=pylint.extensions.broad_try_clause
+
+[MESSAGES CONTROL]
+disable=all
+enable=
+    useless-suppression,
+
+    too-many-try-statements,
+    bad-except-order,
+    catching-non-exception,
+    raising-bad-type,
+    bad-exception-cause,
+    raising-non-exception,
+    broad-exception-caught,
+
+    possibly-used-before-assignment,
+    used-before-assignment,
+    undefined-variable,
+    undefined-loop-variable,
+    cell-var-from-loop,
+    unreachable,
+
+    unused-variable,
+    unused-argument,
+    unused-import,
+    unused-wildcard-import,
+
+    redefined-outer-name,
+    redefined-builtin,
+
+    useless-return,
+    useless-parent-delegation,
+    pointless-statement,
+    expression-not-assigned,
+
+    unneeded-not,
+    consider-using-ternary,
+
+    too-many-nested-blocks,
+
+    too-many-statements,
+    too-many-locals,
+    too-many-arguments,
+    too-many-positional-arguments,
+
+    no-value-for-parameter,
+    too-many-function-args,
+    unexpected-keyword-arg,
+    redundant-keyword-arg,
+    missing-kwoa,
+    positional-only-arguments-expected,
+    assignment-from-no-return,
+    inconsistent-return-statements,
+
+    not-callable,
+    unsubscriptable-object,
+    not-an-iterable,
+    not-a-mapping,
+    unsupported-assignment-operation,
+    unsupported-binary-operation,
+    invalid-slice-index,
+    unbalanced-tuple-unpacking,
+
+    not-context-manager,
+    not-async-context-manager,
+
+    too-many-ancestors,
+    too-many-instance-attributes,
+    abstract-class-instantiated,
+    invalid-length-returned,
+    super-init-not-called,
+    attribute-defined-outside-init,
+    access-member-before-definition,
+
+    invalid-name,
+    disallowed-name,
+
+    logging-unsupported-format,
+    logging-not-lazy,
+    logging-format-interpolation,
+    subprocess-run-check,
+
+    cyclic-import,
+    protected-access,
+    import-error,
+
+    wrong-import-order,
+    wrong-import-position,
+    ungrouped-imports,
+
+    dangerous-default-value,
+
+    anomalous-unicode-escape-in-string,
+
+    missing-module-docstring,
+    missing-class-docstring,
+    missing-function-docstring,
+
+    fixme,
+    deprecated-module,
+    deprecated-method,
+    deprecated-argument,
+    duplicate-code
+
+[IMPORTS]
+deprecated-modules=contextlib
+
+[DESIGN]
+max-args=15
+max-positional-arguments=8
+max-locals=20
+max-statements=40
+max-parents=3
+max-attributes=8
+
+[REFACTORING]
+max-nested-blocks=2
+
+[BROAD_TRY_CLAUSE]
+max-try-statements=3
+
+[REPORTS]
+reports=no
+score=no

@@ -1,0 +1,54 @@
+minimum_pre_commit_version: "4.4.0"
+fail_fast: false
+
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-fix
+        name: Ruff auto-fix
+        entry: ruff check --fix
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: ruff-format
+        name: Ruff format
+        entry: ruff format
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: ruff-check
+        name: Ruff lint
+        entry: ruff check
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: ruff-format-check
+        name: Ruff format check
+        entry: ruff format --check
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: python-compile
+        name: Python compile check
+        entry: python -m py_compile
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: mypy
+        name: mypy type check
+        entry: python -X utf8 -m mypy --config-file mypy.ini
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: pylint
+        name: Pylint lint
+        entry: pylint --rcfile=.pylintrc
+        files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: semgrep
+        name: Semgrep scan
+        entry: semgrep scan --experimental --config .semgrep.yml --error --strict
+        files: '\.py$'
+        language: unsupported
+        require_serial: true

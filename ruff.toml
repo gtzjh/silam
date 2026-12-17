@@ -1,0 +1,141 @@
+target-version = "py310"
+line-length = 79
+indent-width = 4
+
+[lint]
+preview = true
+explicit-preview-rules = false
+
+select = [
+    "E4", "E7", "E9", "F",
+    "E501", "W505",
+    "W",
+
+    "ANN",
+    "ASYNC",
+    "B",
+    "C4",
+    "DTZ",
+    "EM",
+    "ERA",
+    "FA",
+    "FLY",
+    "FURB",
+    "I",
+    "ICN",
+    "INT",
+    "ISC",
+    "LOG",
+    "N",
+    "NPY",
+    "PD",
+    "PERF",
+    "PGH",
+    "PIE",
+    "PL",
+    "PT",
+    "PTH",
+    "PYI",
+    "Q",
+    "RET",
+    "RSE",
+    "RUF",
+    "S",
+    "SIM",
+    "SLF",
+    "SLOT",
+    "T10",
+    "T20",
+    "TC",
+    "TID",
+    "TRY",
+    "UP",
+    "YTT",
+
+    "D",
+    "DOC",
+
+    "G004",
+    "EXE003", "EXE004", "EXE005",
+]
+
+ignore = [
+    "D206", "D207", "D208", "D300",
+    "TD003",
+    "S101",
+    "DOC501",
+    "COM812", "ISC001",
+    "B006", "B023",
+    "B015", "B018",
+    "B016", "B030",
+    "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107",
+    "E402",
+    "E713", "E714",
+    "F821", "F823", "F841", "F901",
+    "N801", "N802", "N803", "N806", "N815", "N816", "N999",
+    "PLE0303",
+    "PLR0913", "PLR0914", "PLR0915", "PLR0917", "PLR1702",
+    "PLR1711",
+    "PLW0717", "PLW1510",
+    "RET502", "RET503",
+    "SIM105", "SIM201", "SIM202", "SIM208",
+    "SLF001",
+    "TC001", "TC002", "TC003",
+]
+
+unfixable = ["B009", "B010", "FURB118"]
+
+logger-objects = ["absl.logging", "tensorflow.io.logging"]
+
+typing-modules = []
+
+[lint.pylint]
+max-public-methods = 10
+max-returns = 6
+max-branches = 8
+max-bool-expr = 4
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.pycodestyle]
+max-doc-length = 72
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.pydoclint]
+ignore-one-line-docstrings = true
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"contextlib".msg = "Do not import or use contextlib."
+"typing.TYPE_CHECKING".msg = "Do not use TYPE_CHECKING."
+"typing_extensions.TYPE_CHECKING".msg = "Do not use TYPE_CHECKING."
+
+[lint.isort]
+force-sort-within-sections = true
+order-by-type = false
+case-sensitive = false
+force-single-line = true
+single-line-exclusions = ["collections.abc", "typing", "typing_extensions"]
+
+[lint.per-file-ignores]
+"test_*.py" = [
+    "S101",
+    "PLR2004",
+]
+"*_test.py" = [
+    "S101",
+    "PLR2004",
+]
+
+[format]
+preview = false
+indent-style = "space"
+quote-style = "double"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+docstring-code-format = true

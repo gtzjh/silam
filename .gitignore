@@ -1,14 +1,30 @@
-/.worktree/
-/.worktrees/
+################################################################################
+# 通用规则
+################################################################################
+# 本地工作目录
 .tmp
 *:Zone.Identifier
+/.worktree/
+/.worktrees/
+
+# 文档目录
+!docs/
+!doc/
+
+# 其他
 /.agents/
 /.aws/
 /.codex/
 /.claude/
+!.pi/
+.superpowers/
 
+# 环境变量与缓存
+.env
+.cache
 
-bin 
+# SILAM 和 KPP 构建产物
+bin
 obj
 /build/sourcelist
 kpp/cbm[45]*/*.f90
@@ -18,17 +34,469 @@ kpp/src/*.o
 kpp/src/tags
 kpp/int/tags
 
+# 构建目录
+[Bb]uild/
+
+# 日志、临时文件和备份
+*.log
+*.out
+*.tmp
+*.bak
+*.swp
+*.pid
+
+# 运行时锁文件，保留依赖锁文件
+*.lock
+!uv.lock
+!renv.lock
+
+################################################################################
+# Visual Studio Code
+################################################################################
+.vscode
+
+# Code Runner 生成的临时文件
+tempCodeRunnerFile.py
+
+################################################################################
+# ArcGIS Pro、ArcMap 与地理数据
+################################################################################
+GpMessages/
+ImportLog/
+
+# ArcGIS Pro project and toolbox files
+*.aprx
+*.atbx
+
+# ArcGIS indexing and thumbnail folders
+.backups/
+GPBAK/
+Index/
+**/.GisRepository/
+
+# ArcMap specific user configurations
+*.mxd.xml
+*.bx.xml
+
+# Ignore File Geodatabases (binary and typically large)
+*.gdb/
+
+# Ignore Mobile Geodatabases (SQLite format)
+*.hlg
+*.geodatabase
+
+# Ignore shapefiles and spatial data (track your source code, not the data)
+*.shp
+*.shx
+*.dbf
+*.prj
+*.sbn
+*.sbx
+*.cpg
+
+# Raster data formats
+*.tif
+*.tiff
+*.img
+
+################################################################################
+# LaTeX
+################################################################################
+## Core latex/pdflatex auxiliary files:
+*.aux
+*.lof
+*.lot
+*.fls
+*.toc
+*.fmt
+*.fot
+*.cb
+*.cb2
+.*.lb
+
+## Intermediate documents:
+*.dvi
+*.xdv
+*-converted-to.*
+# these rules might exclude image files for figures etc.
+# *.ps
+# *.eps
+# *.pdf
+
+## Generated if empty string is given at "Please type another file name for output:"
+.pdf
+
+## Bibliography auxiliary files (bibtex/biblatex/biber):
+*.bbl
+*.bbl-SAVE-ERROR
+*.bcf
+*.bcf-SAVE-ERROR
+*.blg
+*-blx.bib
+*.run.xml
+
+## Build tool auxiliary files:
+*.fdb_latexmk
+*.synctex
+*.synctex(busy)
+*.synctex.gz
+*.synctex.gz(busy)
+*.pdfsync
+*.rubbercache
+rubber.cache
+
+## Build tool directories for auxiliary files
+# latexrun
+latex.out/
+
+## Auxiliary and intermediate files from other packages:
+# algorithms
+*.alg
+*.loa
+
+# achemso
+acs-*.bib
+
+# amsthm
+*.thm
+
+# attachfile2
+*.atfi
+
+# beamer
+*.nav
+*.pre
+*.snm
+*.vrb
+
+# changes
+*.soc
+*.loc
+
+# comment
+*.cut
+
+# context
+*.tuc
+*.tui
+*.tuo
+
+# cprotect
+*.cpt
+
+# elsarticle (documentclass of Elsevier journals)
+*.spl
+
+# endnotes
+*.ent
+
+# fixme
+*.lox
+
+# feynmf/feynmp
+*.mf
+*.mp
+*.t[1-9]
+*.t[1-9][0-9]
+*.tfm
+
+#(r)(e)ledmac/(r)(e)ledpar
+*.end
+*.?end
+*.[1-9]
+*.[1-9][0-9]
+*.[1-9][0-9][0-9]
+*.[1-9]R
+*.[1-9][0-9]R
+*.[1-9][0-9][0-9]R
+*.eledsec[1-9]
+*.eledsec[1-9]R
+*.eledsec[1-9][0-9]
+*.eledsec[1-9][0-9]R
+*.eledsec[1-9][0-9][0-9]
+*.eledsec[1-9][0-9][0-9]R
+
+# glossaries
+*.acn
+*.acr
+*.glg
+*.glg-abr
+*.glo
+*.glo-abr
+*.gls
+*.gls-abr
+*.glsdefs
+*.lzo
+*.lzs
+*.slg
+*.sls
+
+# uncomment this for glossaries-extra (will ignore makeindex's style files!)
+# *.ist
+
+# gnuplot
+*.gnuplot
+*.table
+
+# gnuplottex
+*-gnuplottex-*
+
+# gregoriotex
+*.gaux
+*.glog
+*.gtex
+
+# htlatex
+*.4ct
+*.4tc
+*.idv
+*.lg
+*.trc
+*.xref
+
+# hypdoc
+*.hd
+
+# hyperref
+*.brf
+
+# latexindent will create succesive backup files by default
+#*.bak*
+
+# listings
+*.lol
+
+# luatexja-ruby
+*.ltjruby
+
+# makeidx
+*.idx
+*.ilg
+*.ind
+
+# minitoc
+*.maf
+*.mlf
+*.mlt
+*.mtc[0-9]*
+*.slf[0-9]*
+*.slt[0-9]*
+*.stc[0-9]*
+
+# minted
+_minted*
+*.data.minted
+*.errlog.minted
+*.pyg
+
+# morewrites
+*.mw
+
+# newpax
+*.newpax
+
+# nomencl
+*.nlg
+*.nlo
+*.nls
+
+# pax
+*.pax
+
+# pdfpcnotes
+*.pdfpc
+
+# sagetex
+*.sagetex.sage
+*.sagetex.py
+*.sagetex.scmd
+
+# scrwfile
+*.wrt
+
+# spelling
+*.spell.bad
+*.spell.txt
+
+# svg
+svg-inkscape/
+
+# sympy
+*.sout
+*.sympy
+sympy-plots-for-*.tex/
+
+# pdfcomment
+*.upa
+*.upb
+
+# pythontex
+*.pytxcode
+pythontex-files-*/
+
+# tcolorbox
+*.listing
+
+# thmtools
+*.loe
+
+# thumbs
+*.tmb
+
+# TikZ & PGF
+*.dpth
+*.md5
+*.auxlock
+
+# titletoc
+*.ptc
+
+# todonotes
+*.tdo
+
+# vhistory
+*.hst
+*.ver
+
+# easy-todo
+*.lod
+
+# xcolor
+*.xcp
+
+# xmpincl
+*.xmpi
+
+# xindy
+*.xdy
+
+# xypic precompiled matrices and outlines
+*.xyc
+*.xyd
+
+# endfloat
+*.ttt
+*.fff
+
+# Latexian
+TSWLatexianTemp*
+
+## Editors:
+# WinEdt
+*.sav
+
+# latexindent.pl
+*.bak[0-9]*
+
+# Texpad
+.texpadtmp
+
+# LyX
+*.lyx~
+
+# Kile
+*.backup
+!/kpp/int/*.backup
+
+# KBibTeX
+*~[0-9]*
+
+# TeXnicCenter
+*.tps
+
+# auto folder when using emacs and auctex
+auto/*
+*.el
+!/kpp/site-lisp/*.el
+
+# expex forward references with \gathertags
+*-tags.tex
+
+# standalone packages
+*.sta
+
+# Makeindex log files
+*.lpz
+
+# xwatermark package
+*.xwm
+
+# REVTeX puts footnotes in the bibliography by default, unless the nofootinbib
+# option is specified. Footnotes are the stored in a file with suffix Notes.bib.
+# Uncomment the next line to have this generated file ignored.
+#*Notes.bib
+
+################################################################################
+# R 与 RStudio
+################################################################################
+# History files
+.Rhistory
+.Rapp.history
+
+# Session Data files
+.RData
+.RDataTmp
+
+# 默认绘图输出
+Rplots.pdf
+
+# User-specific files
+.Ruserdata
+
+# Example code in package build process
+*-Ex.R
+
+# Output files from R CMD build
+/*.tar.gz
+
+# Output files from R CMD check
+/*.Rcheck/
+
+# RStudio files
+.Rproj.user/
+
+# produced vignettes
+vignettes/*.html
+vignettes/*.pdf
+
+# OAuth2 token, see https://github.com/hadley/httr/releases/tag/v0.3
+.httr-oauth
+
+# knitr and R markdown default cache directories
+*_cache/
+/cache/
+
+# Temporary files created by R markdown
+*.utf8.md
+*.knit.md
+
+# knitr
+*-concordance.tex
+# TODO Uncomment the next line if you use knitr and want to ignore its generated tikz files
+# *.tikz
+*-tikzDictionary
+
+# R Environment Variables
+.Renviron
+
+# pkgdown site
+
+# translation temp files
+po/*~
+
+# RStudio Connect folder
+rsconnect/
+
+################################################################################
+# Python
+################################################################################
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
 *$py.class
 
-# C extensions
-*.so
-
 # Distribution / packaging
 .Python
-build/
 develop-eggs/
 dist/
 downloads/
@@ -62,11 +530,9 @@ htmlcov/
 .nox/
 .coverage
 .coverage.*
-.cache
 nosetests.xml
 coverage.xml
 *.cover
-*.py.cover
 *.lcov
 .hypothesis/
 .pytest_cache/
@@ -77,7 +543,6 @@ cover/
 *.pot
 
 # Django stuff:
-*.log
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
@@ -151,26 +616,11 @@ __pypackages__/
 
 # Celery stuff
 celerybeat-schedule*
-celerybeat.pid
-
-# Redis
-*.rdb
-*.aof
-*.pid
-
-# RabbitMQ
-mnesia/
-rabbitmq/
-rabbitmq-data/
-
-# ActiveMQ
-activemq-data/
 
 # SageMath parsed files
 *.sage.py
 
 # Environments
-.env
 .envrc
 .venv
 env/
@@ -219,15 +669,6 @@ cython_debug/
 #   Learn more at https://abstra.io/docs
 .abstra/
 
-# Visual Studio Code
-#   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
-#   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#   and can be added to the global gitignore or merged into this file. However, if you prefer, you
-#   could uncomment the following to ignore the entire vscode folder
-# .vscode/
-# Temporary file for partial code execution
-tempCodeRunnerFile.py
-
 # Ruff stuff:
 .ruff_cache/
 
@@ -242,147 +683,207 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+################################################################################
+# Redis 与消息队列
+################################################################################
+# Redis
+*.rdb
+*.aof
 
-# Prerequisites
+# RabbitMQ
+mnesia/
+rabbitmq/
+rabbitmq-data/
+
+# ActiveMQ
+activemq-data/
+
+################################################################################
+# C / C++
+################################################################################
+# 依赖、目标文件和预编译头
 *.d
-
-# Compiled Object files
 *.slo
 *.lo
 *.o
 *.obj
-
-# Precompiled Headers
+*.ko
+*.elf
 *.gch
 *.pch
 
-# Linker files
+# 链接产物
 *.ilk
+*.exp
 
-# Debugger Files
-*.pdb
-
-# Compiled Dynamic libraries
+# 动态库和静态库
 *.so
 *.dylib
 *.dll
 *.so.*
-
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
 *.lai
 *.la
 *.a
 *.lib
 
-# Executables
+# 可执行文件
 *.exe
-*.out
 *.app
+*.i*86
+*.x86_64
+*.hex
 
-# Build directories
-[Bb]uild/
+# 调试信息
+*.pdb
+*.dwo
+*.dSYM/
+*.su
+*.idb
+
+################################################################################
+# CMake 与 vcpkg
+################################################################################
+# CMake
 [Bb]uild-*/
 cmake-build-*/
-
-# CMake generated files
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
 install_manifest.txt
 compile_commands.json
-
-# Temporary files
-*.tmp
-*.log
-*.bak
-*.swp
-
-# vcpkg
-vcpkg_installed/
-
-# debug information files
-*.dwo
-
-# test output & cache
 Testing/
-.cache/
-
-
 CMakeLists.txt.user
-CMakeCache.txt
 CMakeFiles
 CMakeScripts
 Testing
-Makefile
-cmake_install.cmake
-install_manifest.txt
-compile_commands.json
 CTestTestfile.cmake
 _deps
 CMakeUserPresets.json
 
-# CLion
-#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#  and can be added to the global gitignore or merged into this file.  For a more nuclear
-#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
-#cmake-build-*
+# vcpkg
+vcpkg_installed/
 
+################################################################################
+# Fortran 与 Linux 内核模块
+################################################################################
+# 仅忽略编译模块，保留 *.mod.f90 源码和 int.modified_WCOPY 目录
+*.mod
+*.smod
 
-# History files
-.Rhistory
-.Rapp.history
+# Linux 内核模块构建文件
+*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Mkfile.old
+dkms.conf
 
-# Session Data files
-.RData
-.RDataTmp
+################################################################################
+# Microsoft Office
+################################################################################
+# Word temporary
+~$*.doc*
+~$*.dot*
 
-# User-specific files
-.Ruserdata
+# Word Auto Backup File
+Backup of *.doc*
 
-# Example code in package build process
-*-Ex.R
+# Excel temporary
+~$*.xls*
 
-# Output files from R CMD build
-/*.tar.gz
+# Excel Backup File
+*.xlk
 
-# Output files from R CMD check
-/*.Rcheck/
+# PowerPoint temporary
+~$*.ppt*
 
-# RStudio files
-.Rproj.user/
+# Visio autosave temporary files
+*.~vsd*
 
-# produced vignettes
-vignettes/*.html
-vignettes/*.pdf
+################################################################################
+# Windows
+################################################################################
+# Windows thumbnail cache files
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
 
-# OAuth2 token, see https://github.com/hadley/httr/releases/tag/v0.3
-.httr-oauth
+# Dump file
+*.stackdump
 
-# knitr and R markdown default cache directories
-*_cache/
-/cache/
+# Folder config file
+[Dd]esktop.ini
 
-# Temporary files created by R markdown
-*.utf8.md
-*.knit.md
+# Recycle Bin used on file shares
+$RECYCLE.BIN/
 
-# R Environment Variables
-.Renviron
-.env
+# Windows Installer files
+*.cab
+*.msi
+*.msix
+*.msm
+*.msp
 
-# translation temp files
-po/*~
+# Windows shortcuts
+*.lnk
 
-# RStudio Connect folder
-rsconnect/
+################################################################################
+# macOS
+################################################################################
+# General
+.DS_Store
+.localized
+__MACOSX/
+.AppleDouble
+.LSOverride
 
-# compiled code
-src/*.o
-src/*.so
-src/*.dll
+# Resource forks
+._*
+
+# Files and directories that might appear in the root of a volume
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.com.apple.timemachine.supported
+.PKInstallSandboxManager
+.PKInstallSandboxManager-SystemSoftware
+.hotfiles.btree
+.vol
+.file
+.disk_label*
+lost+found
+
+# Directories potentially created on remote AFP share
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Mac OS 6 to 9
+Desktop DB
+Desktop DF
+TheFindByContentFolder
+TheVolumeSettingsFolder
+.FBCIndex
+.FBCSemaphoreFile
+.FBCLockFolder
+
+# Quota system
+.quota.group
+.quota.user
+.quota.ops.group
+.quota.ops.user
+
+# TimeMachine
+Backups.backupdb
+.MobileBackups
+.MobileBackups.trash
+MobileBackups.trash
+tmbootpicker.efi

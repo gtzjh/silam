@@ -25,6 +25,13 @@ test "$(readlink "$LOCAL_WORKTREE/.tmp")" = ../../.tmp
 
 将登记路径和实际 checkout 对照，确认相对链接指向主目录的 `.tmp`。新建时两个目录的状态均须干净，任务 `HEAD` 等于基准。复用时检查祖先关系并记录现况。交接包含 `worktree_path`、`branch`、`base_commit`、`head` 和 `clean`。
 
+日常开发及提交检查在宿主机的任务工作区根目录执行。首次用 `conda env create -f environment.yml` 创建 `silam`。已有环境时按 [environment.yml](../environment.yml) 核对依赖。新增或修改 Python 文件后，将本次改动的相对路径放入 Bash 数组 `changed_files`，激活环境并执行提交检查。
+
+```bash
+conda activate silam
+pre-commit run --files "${changed_files[@]}"
+```
+
 ## 1. 远端环境与点源检查
 
 本地使用已核验的任务工作区准备代码和静态检查。真实数据处理、编译和模拟在约定服务器的现有容器内完成。本地根据私下交接设置连接变量。
@@ -43,12 +50,14 @@ export REPO_URL="${REPO_URL:?}" BRANCH="${BRANCH:?}" CODE_SHA="${CODE_SHA:?}"
 case "$BRANCH" in main|v5.9.1) exit 1 ;; esac
 export S="$P/silam" D="$P/silam-data"
 export BIN="$S/bin/bavaria.gnu"
+export PYTHON_BIN_DIR="${PYTHON_BIN_DIR:-$D/runtime/python/bin}"
+export GNU_TIME="${GNU_TIME:-$D/runtime/gnu-time/bin/time}"
 df -h "$P"
-if ! quota -s; then printf '%s\n' '个人配额需通过文件系统或管理员确认' >&2; fi
+if ! quota -s; then printf '%s\n' '个人存储配额未知' >&2; fi
 cat /proc/self/cgroup
 ```
 
-按容器的 cgroup 挂载点核对 CPU 配额和内存上限，例如 cgroup v2 的 `cpu.max`、`cpuset.cpus.effective`、`memory.max`。若常规 `quota` 查不到共享存储上的个人配额，从文件系统或管理员取得实际配额。核对 `P` 和 `D` 的写权限以及 `IMG` 的读权限。新建 `D` 后将虚拟环境、原始输入、缓存、先导和运行结果放入 `D`，核对其物理路径在 `S` 外且目录权限适合受限数据。容量或权限未确认时暂停对应步骤。
+按容器的 cgroup 挂载点核对 CPU 配额和内存上限，例如 cgroup v2 的 `cpu.max`、`cpuset.cpus.effective`、`memory.max`。个人存储配额查不到时记录为未知，继续执行。`df` 只提供共享文件系统剩余空间。核对 `P` 和 `D` 的写权限以及 `IMG` 的读权限。将私有工具和 Python 环境、原始输入、缓存、先导及运行结果放入 `D`，确认其物理路径在 `S` 外且目录权限适合受限数据。遇实际空间不足或读写失败时暂停受影响步骤。
 
 仅在 `S` 路径未占用时从 `P` 克隆。已有 `S` 时，先核对 `origin` 是交接中的仓库、分支名匹配且工作区干净。然后获取该任务分支并给预期提交做快进。根据 `S` 是否已存在选择以下一段命令。
 
@@ -80,17 +89,18 @@ checkout_status="$(git --no-optional-locks status --porcelain=v1 --untracked-fil
 test -z "$checkout_status"
 ```
 
-确认 GNU make、gfortran/OpenMP、Perl、ecCodes（含样例和 `grib_api.mod`）、NetCDF-C/Fortran（含 `netcdf.mod`、`ncdump`）、BLAS/LAPACK、PROJ、bzip2、`envsubst` 和 GNU time 可用。按 `build/options.gnu` 核对编译器可见的 Fortran 模块及链接库。用 `gfortran --version`、`make --version`、`codes_info`、`nc-config --version`、`nf-config --version` 和 `/usr/bin/time --version` 记录环境。依赖缺失时在现有容器内补齐后重新检查。
+确认 GNU make、gfortran/OpenMP、Perl、ecCodes（含样例和 `grib_api.mod`）、NetCDF-C/Fortran（含 `netcdf.mod`、`ncdump`）、BLAS/LAPACK、PROJ、bzip2、`envsubst` 和 GNU time 可用。按 `build/options.gnu` 核对编译器可见的 Fortran 模块及链接库。用 `gfortran --version`、`make --version`、`codes_info`、`nc-config --version`、`nf-config --version` 和 `"$GNU_TIME" --version` 记录环境。依赖缺失时在现有容器内补齐后重新检查。
 
-准备 Python 3 虚拟环境。已有专用环境时直接激活并核对依赖。依赖包括 NumPy、pandas、xarray、netCDF4、SciPy、Rasterio、Shapely、pyproj、GeoPandas、Zarr v2 读取器和带 Blosc 的 numcodecs，以及预处理使用的 ecCodes Python 绑定。记录 `python --version`、`python -B -m pip freeze` 和 GRIB 工具所用的 ecCodes 版本。后续所有 `python` 命令在 `S` 根用同一解释器执行，保留断言。
+在容器内复用已核验的私有 Python 环境和 GNU time。`PYTHON_BIN_DIR` 和 `GNU_TIME` 可由运行者指定为该环境的绝对路径。依赖包括 NumPy、pandas、xarray、netCDF4、SciPy、Rasterio、Shapely、pyproj、GeoPandas、Zarr v2 读取器和带 Blosc 的 numcodecs，以及预处理使用的 ecCodes Python 绑定。记录 `python --version`、`python -B -m pip freeze` 和 GRIB 工具所用的 ecCodes 版本。后续所有 `python` 命令在 `S` 根用同一解释器执行，保留断言。
 
 ```bash
 mkdir -p "$D/raw" "$D/inputs" "$D/pilot" "$D/cache" "$D/runs"
-# 仅在新建专用环境时执行 venv
-python3 -m venv "$D/venv"
-source "$D/venv/bin/activate"
+test -x "$PYTHON_BIN_DIR/python"
+test -x "$GNU_TIME"
+export PATH="$PYTHON_BIN_DIR:$PATH"
 unset PYTHONOPTIMIZE
-# 按已登记的版本补齐依赖后检查
+test "$(command -v python)" = "$PYTHON_BIN_DIR/python"
+"$GNU_TIME" --version
 python -B -m pip check
 python -B -c 'import eccodes, geopandas, netCDF4, numcodecs, numpy, pandas, pyproj, rasterio, scipy, shapely, xarray, zarr'
 ```
@@ -104,7 +114,8 @@ mkdir "$R"
 mkdir "$R/2020" "$R/2021" "$R/checks"
 cd "$S"
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
-make -C build SETUP=gnu BRANCH=bavaria RULES=full -j2 > "$R/build.log" 2>&1
+"$GNU_TIME" -v -o "$R/build-resources.log" \
+  make -C build SETUP=gnu BRANCH=bavaria RULES=full -j2 > "$R/build.log" 2>&1
 test -x "$BIN"
 ldd "$BIN" > "$R/linkage.txt"
 if grep -Fq 'not found' "$R/linkage.txt"; then
@@ -126,7 +137,7 @@ ln -sfn "$S/ini" "$R/toy/ini"
 mkdir "$R/toy/output"
 (
   cd "$R/toy"
-  /usr/bin/time -v "$BIN" toypoint_mpi.control > run.log 2> resources.log
+  "$GNU_TIME" -v "$BIN" toypoint_mpi.control > run.log 2> resources.log
 )
 grep -F 'Serial version' "$R/toy/run.log"
 grep -F 'Finalising files after time loop' "$R/toy/run.log"
@@ -179,12 +190,11 @@ git diff --exit-code HEAD --
 | `python -B postprocessing/07_merge_corrections.py --analysis-dir "$R/$Y/EXP2/iteration" --ratio "$R/calibration/bias_ratio.nc" --year "$Y" --out "$R/$Y"` | 唯一选中的当年分析 GrADS（含控制及二进制文件）和共用偏差比。写当年 `annual_scale.nc` 和 `final_corr.nc`。（A16） |
 | `python -B evaluation/08_evaluate.py --runs "$R" --out "$R/evaluation"` | 六算例、三阶段站点和网格积分、收支及追溯记录。写 `metrics.csv`、`emission_maps.nc`、`balance.csv`、`manifest.json`、`summary.md`。（A17） |
 
-- **ERA5** 读取 0.25° 的 29×21 个格心，经度 8–15°E、纬度 46.5–51.5°N，含端点。使用 ARCO `ar/` 下的 `model-level-1h-0p25deg.zarr-v1` 和 `full_37-1h-0p25deg-chunk-1.zarr-v3`。模式层为 61–137，变量为 `u v t q clwc ciwc`，用全套 L137 A/B 半层系数。地面量为 `sp 2t 2d 10u 10v lsp cp tcc fsr sd swvl1 lai_hv lai_lv`。两种降水的独立小时积累量用 m 编码，参考时为有效时减一小时，`stepType=accum`、`startStep=0`、`endStep=1`。核对有效时、层号和纬度扫描。试取 2020-03-01 连续 24 小时与插值端点，记录真实流量、峰值占用、耗时和同块重读校验和。用分块字节范围和 Blosc 子块解码后即时裁切。先导值对不上、实际流量不可控或配额不足时停止扩取。通过 A4、A9 及资源评估后再取两年各 `[02-27 00Z, 07-04 00Z)` 和所需额外插值时次，同一有效时的气象只存一份。以匿名方式访问公开 ARCO 桶。合成夹具可用 `ARCO_ROOT` 指向本地同名 Zarr 根。
-- **地表** `phys.sfc` 含地表位势、陆海掩膜、高低植被比例 `z lsm cvh cvl`。两比例场用气象网格和单时次，核对单位与覆盖。州界用官方州级几何，验证投影 EPSG:3035、有效面及所选行政代码。缺少合规版本、来源、覆盖或单位证据时暂停，不用常数填补。[C4 v2.2](https://zenodo.org/records/10516423) · [ECIRAv2](https://zenodo.org/records/15569388) · [巴伐利亚官方行政区数据](https://geodaten.bayern.de/opengeodata/index.html)
+- **ERA5** 读取 0.25° 的 29×21 个格心，经度 8–15°E、纬度 46.5–51.5°N，含端点。使用 ARCO `ar/` 下的 `model-level-1h-0p25deg.zarr-v1` 和 `full_37-1h-0p25deg-chunk-1.zarr-v3`。模式层为 61–137，变量为 `u v t q clwc ciwc`，用全套 L137 A/B 半层系数。地面量为 `sp 2t 2d 10u 10v lsp cp tcc fsr sd swvl1 lai_hv lai_lv`。两种降水的独立小时积累量用 m 编码，参考时为有效时减一小时，`stepType=accum`、`startStep=0`、`endStep=1`。核对有效时、层号和纬度扫描。试取 2020-03-01 连续 24 小时与插值端点，记录真实流量、峰值占用、耗时和同块重读校验和。用分块字节范围和 Blosc 子块解码后即时裁切。先导值对不上、实际流量不可控或存储空间实际不足时停止扩取。通过 A4、A9 及资源评估后再取两年各 `[02-27 00Z, 07-04 00Z)` 和所需额外插值时次，同一有效时的气象只存一份。以匿名方式访问公开 ARCO 桶。合成夹具可用 `ARCO_ROOT` 指向本地同名 Zarr 根。
+- **地表** `phys.sfc` 含地表位势、陆海掩膜、高低植被比例 `z lsm cvh cvl`。两比例场用气象网格和单时次，核对单位与覆盖。州界用官方州级几何，验证投影 EPSG:3035、有效面及所选行政代码。按 CLI 将原始州界放在 `$D/raw/physiography/`，使用 `alkis-verwaltung.zip` 或已核验的 BKG `VG250_LAN.shp`、配套文件和 `VG250_LAN.source.json`。缺少合规版本、来源或单位证据时暂停。两比例场的有效源覆盖见 `valid_fraction` 和静态清单。[C4 v2.2](https://zenodo.org/records/10516423) · [ECIRAv2](https://zenodo.org/records/15569388) · [巴伐利亚官方行政区数据](https://geodaten.bayern.de/opengeodata/index.html)
   - **A5 的 C4 输入** 必须在 `$D/raw/physiography/` 放置 `C4_distribution_NUS_v2.2.nc`，并核对 Zenodo 公布的 MD5。取经纬网格上 `C4_area` 的 2019 年切片，按文件全局属性声明的百分比换算为 0–1 的覆盖率。[C4 v2.2 数据记录](https://zenodo.org/records/10516423)
-  - **A5 的灌溉输入** 同一目录只放 `Total_IR_A_2020.tif` 或 `Total_IR.zip` 之一。本次使用已解压的 TIFF，核对来源并对 TIFF 本身实测 SHA256。使用 ZIP 时核对 Zenodo 公布的 ZIP MD5，再读取其中唯一的 `Total_IR_A_2020.tif`。两种入口均只使用 ECIRAv2 的 2020 年实际灌溉总面积。源栅格采用 EPSG:3035、1 km × 1 km 网格，单位为公顷每格，有效值为 0–100。原件、实测哈希和私有验收资料留在仓库之外，禁止提交。[ECIRA 数据说明](https://pmc.ncbi.nlm.nih.gov/articles/PMC12322114/#Sec9) · [ECIRAv2 数据记录](https://doi.org/10.5281/zenodo.15569388)
-  - **A5 的灌溉覆盖** ECIRAv2 覆盖欧盟 27 国及英国。瑞士、列支敦士登等发布范围外的零值按缺测处理，即使 TIFF 未标记 NoData。正式灌溉入口以 ECIRAv2 为唯一数据源，按发布范围核对固定气象网格的地理覆盖。格心在 8.25°E、47°N 的整个气象格已确认位于瑞士，因此 A5 为 `BLOCKED`，流程在写出灌溉场 `irrigated_area.nc` 及其中的 `valid_fraction` 和完整静态清单之前终止。采用等价产品前，先核实指标、年份、单位、许可及整个气象网格的覆盖，再适配预处理和验收。可加 `--only c4` 独立准备 `c4_frac.nc`。[ECIRA 覆盖国清单](https://pmc.ncbi.nlm.nih.gov/articles/PMC12322114/#Sec9)
-- **桦树源** 核对 `$P/mapping/LargeImages/analysis/tile_label_counts_${Y}.shp` 与当年影像版本、实际 CRS、10 m 像元和有效范围。只取第 6 波段类别 2，沿 UTM 所属带去重。`birch_fraction` 为州内桦树相交面积除以整格面积，`state_fraction` 为州界所占份额。州外源为零，保留州界相交格。区分真实背景、已知非森林掩膜及未知 NoData。州内未知缺口、同优先级影像冲突、错年或面积误差超限时暂停。
+  - **A5 的灌溉输入** 直接读取 `$D/raw/physiography/Total_IR_A_2020.tif`，核对来源及 SHA256。按气象格与有效源像元的重叠面积累计灌溉贡献，再除以整气象格面积。未覆盖部分的源贡献为零，可直接写出结果。[ECIRAv2 数据记录](https://doi.org/10.5281/zenodo.15569388)
+- **桦树源** 核对 `$P/mapping/LargeImages/analysis/tile_label_counts_${Y}.shp` 与当年影像版本、实际 CRS、10 m 像元和有效范围。只取第 6 波段类别 2，沿 UTM 所属带去重。`birch_fraction` 为州内桦树相交面积除以整格面积，`state_fraction` 为州界所占份额。州外源为零，保留州界相交格。区分真实背景、已知非森林掩膜及未知 NoData。已有瓦片内的少量未知缺测不计入类别 2 面积，在 `tiles.csv` 逐瓦片记录缺测面积，在 `mask.nc` 记录全州年度缺测面积和占比。保持整格面积为分母。逐年核对格点面积积分与已知且去重的类别 2 输入面积，差异须 ≤0.1%。缺失瓦片、瓦片足迹未覆盖应有的州内范围、同优先级影像冲突、错年或面积误差超限时暂停。
 - **ePIN** 仅将授权的 `loc.csv`、`spider_data.zip` 和所需 `concat_data/` 桦树日记录传至 `$D/raw/ePIN`，核对复制前后哈希。以原始 `from/to` 与站号核对合并表，站值单位为粒/m³，真实零值有效，空或负值缺测。固定留出 `DEBAMB`、`DEMIND`，其余十个候选站包含 `DEUFS`。从 3 月 10 日本地日锚定 56 组非重叠两日窗，跳过缺日、不连续和含夏令时交叠日的整对，保留 6 月 30 日供逐日评价。PRN 按 `station = ID lat lon 0 ID`，TS 按 UTC 结束时写为 `ID POLLEN_BIRCH YYYY M D H 48 value 6`。用原始日数和相同两日窗的 EXP1 第一层均值筛选，条件为有效日 ≥30、非零日 ≥5、Pearson r >0.3。资格表记录样本量、r 和排除原因。留出站只参与独立评价，空同化组当年停止反演。
 
 示例取先导首时次的地表 GRIB 和静态产物核验键值、单位与维度。
@@ -243,7 +253,7 @@ sha256sum -c "$R/binary.sha256"
   test ! -e run.log && test ! -L run.log || exit 1
   test ! -e resources.log && test ! -L resources.log || exit 1
   set -C
-  /usr/bin/time -v "$BIN" "$C/case.ctrl" > run.log 2> resources.log
+  "$GNU_TIME" -v "$BIN" "$C/case.ctrl" > run.log 2> resources.log
 )
 ```
 

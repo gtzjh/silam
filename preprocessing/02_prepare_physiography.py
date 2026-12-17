@@ -1,8 +1,9 @@
 """Prepare SILAM static meteorology and the official Bavarian state polygon.
 
-Use alkis-verwaltung.zip, C4_distribution_NUS_v2.2.nc and Total_IR.zip in
---raw/physiography. For the BKG alternative, supply the official VG250_LAN
-shapefile and its sidecars, with their source URL, date and SHA256 values in
+Use alkis-verwaltung.zip, C4_distribution_NUS_v2.2.nc and exactly one of
+Total_IR.zip or Total_IR_A_2020.tif in --raw/physiography. For the BKG
+alternative, supply the official VG250_LAN shapefile and its sidecars,
+with their source URL, date and SHA256 values in
 VG250_LAN.source.json. The ERA5 source is public ARCO. A regional
 arco-physiography.nc in the same directory can supply synthetic test inputs
 when --fixture is enabled.
@@ -23,7 +24,6 @@ from zipfile import ZipFile
 import eccodes
 import geopandas as gpd
 import numpy as np
-import rasterio
 import shapely
 import xarray as xr
 from numcodecs import get_codec
@@ -53,12 +53,15 @@ bkg_components = [bkg.with_suffix(suffix) for suffix in (".shp", ".shx", ".dbf",
 bkg_receipt = raw / "VG250_LAN.source.json"
 era5 = raw / "arco-physiography.nc"
 c4_path = raw / "C4_distribution_NUS_v2.2.nc"
-irrigation_path = raw / "Total_IR.zip"
+irrigation_zip = raw / "Total_IR.zip"
+irrigation_tiff = raw / "Total_IR_A_2020.tif"
 arco_url = "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
 alkis_url = "https://geodaten.bayern.de/odd/m/4/verwaltung/alkis-verwaltung.zip"
 bkg_url = "https://gdz.bkg.bund.de/index.php/default/verwaltungsgebiete-1-250-000-stand-01-01-vg250-01-01.html"
 c4_url = "https://doi.org/10.5281/zenodo.10516423"
 irrigation_url = "https://doi.org/10.5281/zenodo.15569388"
+C4_AREA_UNITS_ATTRIBUTE = "C4 area abundance in each pixel"
+C4_AREA_UNITS_METADATA = "unit: percentage of land surface area, range: 0-100"
 required = []
 if "boundary" in selected:
     required.extend([bvv] if bvv.exists() or not bkg.exists() else [*bkg_components, bkg_receipt])
@@ -66,15 +69,27 @@ if "era5" in selected and args.fixture:
     required.append(era5)
 if "c4" in selected:
     required.append(c4_path)
+irrigation_sources = []
 if "irrigation" in selected:
-    required.append(irrigation_path)
+    irrigation_sources = [
+        path for path in (irrigation_zip, irrigation_tiff) if path.exists()
+    ]
+    if len(irrigation_sources) > 1:
+        message = (
+            f"ECIRAv2 2020: provide exactly one of {irrigation_zip.name} "
+            f"or {irrigation_tiff.name}"
+        )
+        raise SystemExit(message)
+    required.extend(irrigation_sources)
 missing = [str(path) for path in required if not path.is_file()]
+if "irrigation" in selected and not irrigation_sources:
+    missing.append(f"{irrigation_zip} or {irrigation_tiff}")
 if missing:
-    raise SystemExit(f"Missing verified source files: {', '.join(missing)}")
+    raise SystemExit(f"Missing source files: {', '.join(missing)}")
 if not args.fixture:
     for name, digest in [
         (c4_path, "1716c1c19b3b4071f44acf9675fa3257"),
-        (irrigation_path, "211e49a8b155a64b36f11323c008bd40"),
+        (irrigation_zip, "211e49a8b155a64b36f11323c008bd40"),
     ]:
         if name in required:
             with name.open("rb") as stream:
@@ -382,9 +397,35 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
             fraction = fraction.isel({time_dim: int(year_idx[0])}).transpose(lat_dim, lon_dim)
             fraction = fraction.assign_coords({lon_dim: (fraction[lon_dim] + 180) % 360 - 180})
             fraction = fraction.sortby(lat_dim).sortby(lon_dim)
-            units = fraction.attrs.get("units", "").strip().casefold()
-            if units not in {"%", "percent", "percentage", "1", "fraction", "dimensionless", "m2 m-2", "m2/m2"}:
-                raise SystemExit(f"2019 C4 {name} has no verifiable fraction unit: {units!r}")
+            variable_units = fraction.attrs.get("units", "")
+            units = (
+                variable_units.strip().casefold()
+                if isinstance(variable_units, str) else None
+            )
+            percent_units = {"%", "percent", "percentage"}
+            fraction_units = {"1", "fraction", "dimensionless", "m2 m-2", "m2/m2"}
+            area_metadata = c4.attrs.get(C4_AREA_UNITS_ATTRIBUTE)
+            units_source = None
+            if (
+                name.casefold() == "c4_area"
+                and isinstance(area_metadata, str)
+                and area_metadata == C4_AREA_UNITS_METADATA
+            ):
+                if units is None or (units and units not in percent_units):
+                    message = (
+                        f"2019 C4 {name} has conflicting fraction units: "
+                        f"{variable_units!r} and {area_metadata!r}"
+                    )
+                    raise SystemExit(message)
+                if not units:
+                    units = "%"
+                units_source = {C4_AREA_UNITS_ATTRIBUTE: area_metadata}
+            if units not in percent_units | fraction_units:
+                message = (
+                    f"2019 C4 {name} has no verifiable fraction unit: "
+                    f"{variable_units!r}"
+                )
+                raise SystemExit(message)
             source_lat = fraction[lat_dim].values.astype("float64")
             source_lon = fraction[lon_dim].values.astype("float64")
 
@@ -403,7 +444,7 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
                 edge_sets.append(edges[index[0]:index[-1] + 2])
                 index_sets.append(index)
             values = fraction.isel({lat_dim: index_sets[0], lon_dim: index_sets[1]}).values.astype("float64")
-            if units in {"%", "percent", "percentage"}:
+            if units in percent_units:
                 values /= 100
             valid = ~np.isnan(values)
             if np.any(valid & ((values < 0) | (values > 1))):
@@ -431,74 +472,136 @@ with tempfile.TemporaryDirectory(dir=inputs, prefix=".static-") as directory:
             "year": 2019, "variable": name, "units": units,
             "method": "area-weighted fraction over valid source support",
         }
+        if units_source is not None:
+            source_details["c4_frac"]["units_source"] = units_source
 
-    if "irrigation" in selected:
-        with irrigation_path.open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        with ZipFile(irrigation_path) as archive:
-            members = [name for name in archive.namelist() if Path(name).name == "Total_IR_A_2020.tif"]
-            if len(members) != 1:
-                raise SystemExit(f"ECIRAv2 requires exactly one Total_IR_A_2020.tif member: {members}")
-            with MemoryFile(archive.read(members[0])) as raster_file, raster_file.open() as raster:
-                affine = raster.transform
-                if (raster.count != 1 or raster.crs is None or raster.crs.to_epsg() != 3035
-                        or (affine.a, affine.b, affine.d, affine.e) != (1000, 0, 0, -1000)):
-                    raise SystemExit("ECIRAv2 2020 requires an EPSG:3035 1 km north-up single-band raster")
-                if raster.units[0] not in {None, "", "ha", "hectares"}:
-                    raise SystemExit(f"ECIRAv2 2020 has unexpected raster units: {raster.units[0]}")
-                if raster.scales != (1.0,) or raster.offsets != (0.0,):
-                    raise SystemExit("ECIRAv2 2020 metadata unexpectedly applies a scale or an offset")
-
-                left, bottom = np.meshgrid(lon_edges[:-1], lat_edges[:-1])
-                right, top = np.meshgrid(lon_edges[1:], lat_edges[1:])
-                polygons = shapely.segmentize(shapely.box(left, bottom, right, top), 0.005)
-                transformer = Transformer.from_crs(4326, 3035, always_xy=True)
-                polygons = shapely.transform(polygons, transformer.transform, interleaved=False)
-                bounds = shapely.bounds(polygons)
-                cols_begin = np.maximum(0, np.floor((bounds[:, :, 0] - affine.c) / 1000).astype(int))
-                cols_end = np.minimum(raster.width, np.ceil((bounds[:, :, 2] - affine.c) / 1000).astype(int))
-                rows_begin = np.maximum(0, np.floor((affine.f - bounds[:, :, 3]) / 1000).astype(int))
-                rows_end = np.minimum(raster.height, np.ceil((affine.f - bounds[:, :, 1]) / 1000).astype(int))
-                col0, col1 = cols_begin.min(), cols_end.max()
-                row0, row1 = rows_begin.min(), rows_end.max()
-                if col1 <= col0 or row1 <= row0:
-                    raise SystemExit("ECIRAv2 2020 raster does not cover the G4 grid")
-                hectares = raster.read(1, window=Window(col0, row0, col1 - col0, row1 - row0), masked=True)
-                values = hectares.astype("float64").filled(np.nan)
-                valid = np.isfinite(values)
-                if np.any(valid & ((values < 0) | (values > 100))):
-                    raise SystemExit("ECIRAv2 2020 has valid hectares outside [0,100] per square kilometre")
-
-                overlap_area = np.zeros(shape)
-                irrigation_area = np.zeros(shape)
-                for y, x in np.ndindex(shape):
-                    begin_x, end_x = cols_begin[y, x], cols_end[y, x]
-                    begin_y, end_y = rows_begin[y, x], rows_end[y, x]
-                    if end_x <= begin_x or end_y <= begin_y:
-                        continue
-                    rows, cols = np.meshgrid(
-                        np.arange(begin_y, end_y), np.arange(begin_x, end_x), indexing="ij"
+    if irrigation_sources:
+        irrigation_path = irrigation_sources[0]
+        member = None
+        if irrigation_path == irrigation_zip:
+            with irrigation_path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            with ZipFile(irrigation_path) as archive:
+                members = [
+                    name for name in archive.namelist()
+                    if Path(name).name == irrigation_tiff.name
+                ]
+                if len(members) != 1:
+                    message = (
+                        f"ECIRAv2 requires exactly one {irrigation_tiff.name} "
+                        f"member: {members}"
                     )
-                    known = valid[rows - row0, cols - col0]
-                    rows, cols = rows[known], cols[known]
-                    pixel_x = affine.c + 1000 * cols
-                    pixel_y = affine.f - 1000 * rows
-                    pixels = shapely.box(pixel_x, pixel_y - 1000, pixel_x + 1000, pixel_y)
-                    overlap = shapely.area(shapely.intersection(polygons[y, x], pixels))
-                    overlap_area[y, x] = overlap.sum()
-                    irrigation_area[y, x] = np.dot(overlap, values[rows - row0, cols - col0]) / 100
+                    raise SystemExit(message)
+                member = members[0]
+                raster_content = archive.read(member)
+        else:
+            raster_content = irrigation_path.read_bytes()
+            digest = hashlib.sha256(raster_content).hexdigest()
+        with (
+            MemoryFile(raster_content) as raster_file,
+            raster_file.open() as raster,
+        ):
+            affine = raster.transform
+            expected_grid = (
+                raster.crs is not None
+                and raster.crs.to_epsg() == 3035
+                and (affine.a, affine.b, affine.d, affine.e) == (1000, 0, 0, -1000)
+            )
+            if raster.driver != "GTiff" or raster.count != 1 or not expected_grid:
+                raise SystemExit(
+                    "ECIRAv2 2020 requires an EPSG:3035 1 km north-up "
+                    "single-band GeoTIFF"
+                )
+            if raster.units[0] not in {None, "", "ha", "hectares"}:
+                raise SystemExit(f"ECIRAv2 2020 has unexpected raster units: {raster.units[0]}")
+            if raster.scales != (1.0,) or raster.offsets != (0.0,):
+                raise SystemExit("ECIRAv2 2020 metadata unexpectedly applies a scale or an offset")
 
-                total_area = shapely.area(polygons)
-                irrigated_fraction = irrigation_area / total_area
-                irrigated_fraction[overlap_area == 0] = np.nan
+            left, bottom = np.meshgrid(lon_edges[:-1], lat_edges[:-1])
+            right, top = np.meshgrid(lon_edges[1:], lat_edges[1:])
+            polygons = shapely.segmentize(shapely.box(left, bottom, right, top), 0.005)
+            transformer = Transformer.from_crs(4326, 3035, always_xy=True)
+            polygons = shapely.transform(polygons, transformer.transform, interleaved=False)
+            bounds = shapely.bounds(polygons)
+            cols_begin = np.maximum(0, np.floor((bounds[:, :, 0] - affine.c) / 1000).astype(int))
+            cols_end = np.minimum(raster.width, np.ceil((bounds[:, :, 2] - affine.c) / 1000).astype(int))
+            rows_begin = np.maximum(0, np.floor((affine.f - bounds[:, :, 3]) / 1000).astype(int))
+            rows_end = np.minimum(raster.height, np.ceil((affine.f - bounds[:, :, 1]) / 1000).astype(int))
+            col0, col1 = cols_begin.min(), cols_end.max()
+            row0, row1 = rows_begin.min(), rows_end.max()
+            if col1 <= col0 or row1 <= row0:
+                raise SystemExit("ECIRAv2 2020 raster does not cover the G4 grid")
+            hectares = raster.read(1, window=Window(col0, row0, col1 - col0, row1 - row0), masked=True)
+            values = hectares.astype("float64").filled(np.nan)
+            valid = np.isfinite(values)
+            if np.any(valid & ((values < 0) | (values > 100))):
+                raise SystemExit("ECIRAv2 2020 has valid hectares outside [0,100] per square kilometre")
+
+            overlap_area = np.zeros(shape)
+            irrigation_area = np.zeros(shape)
+            for y, x in np.ndindex(shape):
+                begin_x, end_x = cols_begin[y, x], cols_end[y, x]
+                begin_y, end_y = rows_begin[y, x], rows_end[y, x]
+                if end_x <= begin_x or end_y <= begin_y:
+                    continue
+                rows, cols = np.meshgrid(
+                    np.arange(begin_y, end_y), np.arange(begin_x, end_x), indexing="ij"
+                )
+                known = valid[rows - row0, cols - col0]
+                rows, cols = rows[known], cols[known]
+                pixel_x = affine.c + 1000 * cols
+                pixel_y = affine.f - 1000 * rows
+                pixels = shapely.box(pixel_x, pixel_y - 1000, pixel_x + 1000, pixel_y)
+                overlap = shapely.area(shapely.intersection(polygons[y, x], pixels))
+                overlap_area[y, x] = overlap.sum()
+                irrigation_area[y, x] = np.dot(overlap, values[rows - row0, cols - col0]) / 100
+
+            total_area = shapely.area(polygons)
+            irrigated_fraction = irrigation_area / total_area
+            irrigated_fraction[overlap_area == 0] = np.nan
         output_fields["irrigated_area"] = (2020, irrigated_fraction, overlap_area / total_area)
         source_details["irrigated_area"] = {
             "source": "synthetic fixture" if args.fixture else irrigation_url,
             "path": irrigation_path.name, "sha256": digest, "version": "2",
             "license": "CC BY",
-            "year": 2020, "member": members[0], "units": "ha per 1 km² source cell",
+            "year": 2020, "units": "ha per 1 km² source cell",
             "method": "allocated irrigated area divided by the entire weather cell area",
         }
+        if member is not None:
+            source_details["irrigated_area"]["member"] = member
+        else:
+            source_details["irrigated_area"]["archive_verification"] = (
+                "not verified against the published Total_IR.zip MD5"
+            )
+
+        # GISCO 2020 confirms that this entire G4 weather cell is in Switzerland.
+        # © EuroGeographics for the administrative boundaries.
+        west, south, east, north = 8.125, 46.875, 8.375, 47.125
+        if (
+            not args.fixture
+            and lon_edges[0] <= west <= east <= lon_edges[-1]
+            and lat_edges[0] <= south <= north <= lat_edges[-1]
+        ):
+            window_values = values[valid]
+            print(json.dumps({
+                "inputs": {"irrigated_area": source_details["irrigated_area"]},
+                "raster_window_valid_pixels": int(window_values.size),
+                "raster_window_range_ha": (
+                    [float(window_values.min()), float(window_values.max())] if window_values.size else None
+                ),
+                "unsupported_weather_cell": {
+                    "country": "Switzerland", "bounds_wsen_epsg4326": [west, south, east, north],
+                    "boundary_source": "https://gisco-services.ec.europa.eu/distribution/v2/countries/"
+                                       "distribution/CH-region-01m-3035-2020.geojson",
+                },
+            }, ensure_ascii=False), flush=True)
+            raise SystemExit(
+                "ECIRAv2 2020 lacks documented irrigation coverage for the G4 grid. "
+                "The published study area is the EU27 and the United Kingdom (https://doi.org/10.1038/s41597-025-05628-y). "
+                f"The full weather cell at {west}–{east}°E, {south}–{north}°N lies in Switzerland. "
+                "Liechtenstein also intersects G4 outside the documented study area. "
+                "Raster values there have unknown irrigation support."
+            )
 
     for name, (year, values, coverage) in output_fields.items():
         if np.any((coverage < -1e-10) | (coverage > 1 + 1e-10)):

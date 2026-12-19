@@ -106,6 +106,7 @@ MODULE source_terms_general
   public observe_params_emission
   public inject_params_emission
   public add_tla_emission
+  public store_emission_trajectory, restore_emission_trajectory
 
 
   ! The private functions and subroutines for general source
@@ -4696,7 +4697,7 @@ call msg('Dumping Px')
     type(t_tla_trajectory), intent(inout) :: traj
     logical :: ifStoreEmission
 
-    integer :: iTmp
+    integer :: iTmp, n_storage
 
     ifStoreEmission = .FALSE.
     do iTmp = 1, size(src%src_info_lst)
@@ -4711,13 +4712,108 @@ call msg('Dumping Px')
 
     if (ifStoreEmission) then
           call msg("Pollen source presence detected by  add_tla_emission")
-          call msg("add_tla_emission requests storage for emission massmap")
+          call msg("add_tla_emission requests storage for emission massmap and moments")
           call msg("All emission will be bypassed on adjoint")
-          call add_tla_traj(pollen_source_flag, traj, nsp_emis)  ! one value per emission species per cel
+          ! The pollen source writes only vertical moments. If any other source
+          ! is present the shared cache must also preserve both horizontal moments.
+          n_storage = 4*nsp_emis
+          if (fu_num_sources_total(src) == src%n_pollen) n_storage = 2*nsp_emis
+          call add_tla_traj(pollen_source_flag, traj, n_storage)
           call set_store_forward(traj, .TRUE.)  !! Emission has to be stored and re-stored also in forward run
     endif
 
   end subroutine add_tla_emission
+
+  !************************************************************************************
+
+  logical function fu_emission_trajectory_shape(cache, mass, moment_x, moment_y, moment_z) result(ok)
+    implicit none
+    real, dimension(:,:,:,:), intent(in) :: cache, mass, moment_x, moment_y, moment_z
+    integer :: nsp, n_moments
+    integer, dimension(4) :: cache_shape, mass_shape, moment_shape
+
+    cache_shape = shape(cache)
+    mass_shape = shape(mass)
+    moment_shape = shape(moment_z)
+    nsp = mass_shape(1)
+    n_moments = moment_shape(1)
+    ok = all(mass_shape > 0) .and. n_moments > 0 .and. n_moments <= nsp .and. &
+       & (cache_shape(1) == 2*nsp .or. cache_shape(1) == 4*nsp) .and. &
+       & all(cache_shape(2:4) == mass_shape(2:4)) .and. all(moment_shape(2:4) == mass_shape(2:4)) .and. &
+       & all(shape(moment_x) == moment_shape) .and. all(shape(moment_y) == moment_shape)
+    if (fu_fails(ok, 'Invalid emission trajectory dimensions', 'fu_emission_trajectory_shape')) return
+  end function fu_emission_trajectory_shape
+
+  !************************************************************************************
+
+  logical function fu_emission_trajectory_written(first_mass) result(written)
+    implicit none
+    real, intent(in) :: first_mass
+    type(ieee_class_type) :: mass_class
+
+    ! The TLA allocator initializes every value to a quiet NaN. Use IEEE
+    ! classification as in the existing TLA replay code, also in fast-math builds.
+    mass_class = ieee_class(first_mass)
+    written = mass_class /= ieee_quiet_nan .and. mass_class /= ieee_signaling_nan .and. &
+             & mass_class /= ieee_positive_inf .and. mass_class /= ieee_negative_inf
+  end function fu_emission_trajectory_written
+
+  !************************************************************************************
+
+  subroutine store_emission_trajectory(cache, mass, moment_x, moment_y, moment_z)
+    implicit none
+    real, dimension(:,:,:,:), intent(inout) :: cache
+    real, dimension(:,:,:,:), intent(in) :: mass, moment_x, moment_y, moment_z
+    integer :: nsp, n_moments
+
+    if (.not. fu_emission_trajectory_shape(cache, mass, moment_x, moment_y, moment_z)) return
+    if (fu_fails(fu_emission_trajectory_written(mass(1,1,1,1)), &
+               & 'Non-finite source mass', 'store_emission_trajectory')) return
+
+    nsp = size(mass,1)
+    n_moments = size(moment_z,1)
+
+    if (size(cache,1) == 2*nsp) then
+      if (fu_fails(.not. any(moment_x /= 0.0) .and. .not. any(moment_y /= 0.0), &
+                 & 'Horizontal moment in a pollen-only trajectory', 'store_emission_trajectory')) return
+    endif
+
+    ! The first dimension is packed in blocks of nsp: mass, Z moment, and
+    ! (for mixed sources) X and Y moments. Bulk moment maps may have one species.
+    cache = 0.0
+    cache(1:nsp,:,:,:) = mass
+    cache(nsp+1:nsp+n_moments,:,:,:) = moment_z
+    if (size(cache,1) == 4*nsp) then
+      cache(2*nsp+1:2*nsp+n_moments,:,:,:) = moment_x
+      cache(3*nsp+1:3*nsp+n_moments,:,:,:) = moment_y
+    endif
+  end subroutine store_emission_trajectory
+
+  !************************************************************************************
+
+  logical function restore_emission_trajectory(cache, mass, moment_x, moment_y, moment_z) result(restored)
+    implicit none
+    real, dimension(:,:,:,:), intent(in) :: cache
+    real, dimension(:,:,:,:), intent(inout) :: mass, moment_x, moment_y, moment_z
+    integer :: nsp, n_moments
+
+    restored = .false.
+    if (.not. fu_emission_trajectory_shape(cache, mass, moment_x, moment_y, moment_z)) return
+    if (.not. fu_emission_trajectory_written(cache(1,1,1,1))) return
+
+    nsp = size(mass,1)
+    n_moments = size(moment_z,1)
+    mass = cache(1:nsp,:,:,:)
+    moment_z = cache(nsp+1:nsp+n_moments,:,:,:)
+    if (size(cache,1) == 4*nsp) then
+      moment_x = cache(2*nsp+1:2*nsp+n_moments,:,:,:)
+      moment_y = cache(3*nsp+1:3*nsp+n_moments,:,:,:)
+    else
+      moment_x = 0.0
+      moment_y = 0.0
+    endif
+    restored = .true.
+  end function restore_emission_trajectory
 
 !!! Original code from MAS. 
 !!!  !************************************************************************************
@@ -5394,10 +5490,9 @@ call msg('Dumping Px')
     integer :: iSrc, iThread, nThreads, iTmp, iSp
     real, dimension(:), pointer :: fWork
     real, dimension(:,:), pointer :: fMassTimeCommon
-    real, dimension(:,:,:,:), pointer :: emsTLA !! Actually just an image of the emission massmap
-                                                !!(nSpEmis,nz,nx,ny)
+    real, dimension(:,:,:,:), pointer :: emsTLA ! Packed mass and emission moments
     integer, dimension(:), pointer :: iSlotStart, iSlotEnd
-    real :: fTmp
+    logical :: restored
     real(r8k), dimension(:), pointer :: fMassInjectedThread
     character(len=*), parameter :: sub_name = 'inject_emission_eulerian'
 
@@ -5418,35 +5513,27 @@ call msg('Dumping Px')
     !$ endif
 
 !call msg('Grand total of emission map before emission:',sum(mapEmis%arM(:,:,:,:,:)))
-!! FIXME HACK
-!! The pollen source is incapable of emitting same amount twice: each emission cycle 
-!! makes irreversible changes to the emission fields (they are single-time)
-!! The hackish solution is to use TLA also in forward emission to emit the first-pass
-!! values forever. 
-!! For that we store "42" to (1,1,1,1) and use it as an indicator that the emission is 
-!! right. This will break subsequent DA, which did not work with pollen source anyway...
-!!The "forecast" will be also broken , but, at least the assimilation will be self-consistent. 
-
-    if (defined(tla_traj)) then 
+    ! Pollen phenology is non-reentrant. Use its original unscaled emission
+    ! mass and moments on all repeated forward and adjoint visits to the step.
+    nullify(emsTLA)
+    if (defined(tla_traj)) then
       emsTLA => fu_get_tla_map(tla_traj, pollen_source_flag)
       if (associated(emsTLA)) then
-        fTmp = emsTLA(1,1,1,1)
-        if (ieee_class(fTmp) == IEEE_POSITIVE_NORMAL) then !! check for not NaN without triggering an FPE error
-          if (fTmp == 42.)  then !!HACK
-            call msg("Restoring emission massmap from TLA fTmp = ", fTmp)
-            mapEmis%arM(:,1,:,:,:) = emsTLA(:,:,:,:)
-            mapEmis%arM(1,1,1,1,1) = 0. !!!! FIXME HACK
-            mapEmis%ifGridValid = .true.
-            mapEmis%ifColumnValid = .true.
-            do iSp = 1,SIZE(mapEmis%arM,1)
-              fMassInjected(:) = sum(emsTLA(iSp,:,:,:))
-            enddo
-            return
-          else
-            call msg("NOT Restoring emission massmap1 from TLA fTmp = ", fTmp)
-         endif
-        else
-          call msg("NOT Restoring emission massmap2 from TLA fTmp = ", fTmp)
+        if (fu_fails(mapEmis%nSrc == 1, 'Emission trajectory requires one source dimension', sub_name)) return
+        restored = restore_emission_trajectory(emsTLA, mapEmis%arM(:,1,:,:,:), &
+                         & mapCoordX_emis%arM(:,1,:,:,:), mapCoordY_emis%arM(:,1,:,:,:), mapCoordZ_emis%arM(:,1,:,:,:))
+        if (error) return
+        if (restored) then
+          call msg("Restoring emission massmap from TLA")
+          mapEmis%ifGridValid = .true.
+          mapEmis%ifColumnValid = .true.
+          do iSp = 1, size(mapEmis%arM,1)
+            fMassInjected(iSp) = sum(real(mapEmis%arM(iSp,1,:,:,:), r8k))
+          enddo
+          return
+        elseif (fu_sec(timestep) < 0) then
+          call set_error('Missing emission trajectory in adjoint step', sub_name)
+          return
         endif
       endif
     endif
@@ -5686,16 +5773,12 @@ call msg('Dumping Px')
       if(error)return
     end do
 
-    !!! Save emission massmap if needed
-    if (fu_sec(timestep) > 0) then
-      if (defined(tla_traj)) then 
-        emsTLA => fu_get_tla_map(tla_traj, pollen_source_flag)
-        if (associated(emsTLA)) then 
-           call msg("Storing emission massmap to TLA")
-           emsTLA(:,:,:,:) = mapEmis%arM(:,1,:,:,:)
-           emsTLA(1,1,1,1) = 42. !!HACK
-         endif
-      endif
+    ! Cache the raw source before the emission processor scales it.
+    if (fu_sec(timestep) > 0 .and. associated(emsTLA)) then
+      call store_emission_trajectory(emsTLA, mapEmis%arM(:,1,:,:,:), &
+                         & mapCoordX_emis%arM(:,1,:,:,:), mapCoordY_emis%arM(:,1,:,:,:), mapCoordZ_emis%arM(:,1,:,:,:))
+      if (error) return
+      call msg("Storing emission massmap to TLA")
     endif
 
 !call msg('Grand total of emission map after emission:',sum(mapEmis%arM(:,:,:,:,:)))

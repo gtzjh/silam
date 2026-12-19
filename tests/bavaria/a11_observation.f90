@@ -1,7 +1,7 @@
 ! Exercise the SILAM station observation operator with prescribed node states.
 ! The independent reference integrates linear segments in the time domain.
 program a11_observation
-  use observations_in_situ, only: inSituObservation, Tmass_map, Tfield_buffer, &
+  use observations_in_situ, only: inSituObservation, Tmass_map, Tfield_buffer, mass_map_missing, silja_true, &
        silja_time, silja_interval, fu_set_time_utc, fu_set_interval_sec, fu_opposite, &
        zero_interval, int_missing, error, run_log_funit, air_density_flag, disp_cell_airmass_flag, &
        cloud_metric_geometry_flag, cloud_metric_cellmass_flag, observation_scaling, &
@@ -9,6 +9,9 @@ program a11_observation
        restart_in_situ, observe_in_situ, inject_in_situ, fu_in_situ_time_weight, &
        operator(+), operator(*)
   use source_apportionment, only: set_da_source_indices
+  use advection_eulerian, only: fu_advection_centre_from_moment
+  use source_terms_general, only: store_emission_trajectory, restore_emission_trajectory
+  use toolbox, only: F_NAN
   use tangent_linear, only: t_tla_trajectory, add_tla_traj, set_store_forward, &
        alloc_tla_trajs, prepare_tla_step, fu_get_tla_map
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -30,11 +33,11 @@ program a11_observation
   origin = fu_set_time_utc(2020, 3, 6, 0, 0, 0.)
   dt = fu_set_interval_sec(real(step_seconds))
   call set_da_source_indices(2)
-  allocate(state_map%arm(1,1,1,1,1))
-  state_map%nx = 1
-  allocate(adjoint_map%arm(1,3,1,1,1), adjoint_map%ifColumnValid(3,1,1), &
-           adjoint_map%ifGridValid(1,3))
-  adjoint_map%nx = 1
+  call setup_map(state_map, 1)
+  call setup_map(adjoint_map, 3)
+  call setup_map(px, 3)
+  call setup_map(py, 3)
+  call setup_map(pz, 3)
   allocate(buffer%buffer_quantities(2), buffer%p4d(2))
   buffer%buffer_quantities = (/air_density_flag, disp_cell_airmass_flag/)
   buffer%p4d(1)%past%p2d(1)%ptr => density_start
@@ -56,6 +59,9 @@ program a11_observation
   end do
   call check_3d()
   call check_zero_observation()
+  call check_injection_moments()
+  call check_centre_conversion()
+  call check_emission_cache()
   call check_trajectory()
   if (error .or. failures /= 0) then
     write(*,*) 'A11 native observation FAIL', failures
@@ -64,6 +70,26 @@ program a11_observation
   write(*,*) 'A11 native observation PASS'
 
 contains
+
+  subroutine setup_map(map, nsrc)
+    type(Tmass_map), intent(out) :: map
+    integer, intent(in) :: nsrc
+    map = mass_map_missing
+    map%defined = silja_true
+    map%nx = 1
+    map%ny = 1
+    map%n3d = 1
+    map%nSrc = nsrc
+    map%nSpecies = 1
+    map%nXBorder = 0
+    map%nYBorder = 0
+    map%n3DBorder = 0
+    map%nSrcBorder = 0
+    allocate(map%arm(1,nsrc,1,1,1), map%ifColumnValid(nsrc,1,1), map%ifGridValid(1,nsrc))
+    map%arm = 0.
+    map%ifColumnValid = .false.
+    map%ifGridValid = .false.
+  end subroutine setup_map
 
   subroutine setup_obs(obs, ends, durations)
     type(inSituObservation), intent(out) :: obs
@@ -99,6 +125,9 @@ contains
 
   subroutine clear_adjoint()
     adjoint_map%arm = 0.
+    px%arm = 0.
+    py%arm = 0.
+    pz%arm = 0.
     adjoint_map%ifGridValid = .false.
     adjoint_map%ifColumnValid = .false.
   end subroutine clear_adjoint
@@ -247,6 +276,189 @@ contains
                          disp_buf_ptr=buffer, cloud_metric_flag=cloud_metric_geometry_flag)
     call assert_close('zero observation injection', adjoint_map%arm(1,DA_ZERO,1,1,1)/observation_scaling, 17.)
   end subroutine check_zero_observation
+
+  subroutine check_injection_moments()
+    type(inSituObservation) :: obs
+    real, parameter :: old_mass = 6., added_mass = 4., stored_cm(3) = (/.12, -.07, .15/)
+    real :: total, moments(3)
+    integer :: repetition, dimension_index
+
+    call setup_obs(obs, (/0./), (/0./))
+    state_map%arm = 17.*cell_volume
+    obs%obsData = 13.
+    call observe_in_situ(obs, state_map, px, py, buffer, cloud_metric_geometry_flag, int_missing, &
+                         origin, dt, node_mode=.true.)
+    call clear_adjoint()
+    call initialise_moments(old_mass, stored_cm)
+    do repetition = 1, 2
+      call inject_in_situ(obs, adjoint_map, px, py, pz, origin, fu_opposite(dt), 0, 1, &
+                           node_mode=.true., disp_buf_ptr=buffer, cloud_metric_flag=cloud_metric_geometry_flag)
+      total = adjoint_map%arm(1,DA_POSITIVE,1,1,1)/observation_scaling
+      moments = (/px%arm(1,DA_POSITIVE,1,1,1), py%arm(1,DA_POSITIVE,1,1,1), pz%arm(1,DA_POSITIVE,1,1,1)/)
+      call assert_close('repeated injection mass', total, old_mass + repetition*added_mass)
+      do dimension_index = 1, 3
+        call assert_close('uniform injection preserves raw first moment', &
+             total*moments(dimension_index), old_mass*stored_cm(dimension_index))
+      end do
+    end do
+    call clear_adjoint()
+    ! Exercise exact signed cancellation and require a well-defined CM.
+    call initialise_moments(-added_mass, stored_cm)
+    call restart_in_situ(obs, .false.)
+    call inject_in_situ(obs, adjoint_map, px, py, pz, origin, fu_opposite(dt), 0, 1, &
+                         node_mode=.true., disp_buf_ptr=buffer, cloud_metric_flag=cloud_metric_geometry_flag)
+    call assert_close('cancelled injection mass', adjoint_map%arm(1,DA_POSITIVE,1,1,1)/observation_scaling, 0.)
+    moments = (/px%arm(1,DA_POSITIVE,1,1,1), py%arm(1,DA_POSITIVE,1,1,1), pz%arm(1,DA_POSITIVE,1,1,1)/)
+    do dimension_index = 1, 3
+      call assert_close('cancelled injection moment', moments(dimension_index), 0.)
+    end do
+    call clear_adjoint()
+    ! A zero old mass may have stale moments from a previous operation.
+    call initialise_moments(0., stored_cm)
+    call restart_in_situ(obs, .false.)
+    call inject_in_situ(obs, adjoint_map, px, py, pz, origin, fu_opposite(dt), 0, 1, &
+                         node_mode=.true., disp_buf_ptr=buffer, cloud_metric_flag=cloud_metric_geometry_flag)
+    call assert_close('fresh injection mass', adjoint_map%arm(1,DA_POSITIVE,1,1,1)/observation_scaling, added_mass)
+    moments = (/px%arm(1,DA_POSITIVE,1,1,1), py%arm(1,DA_POSITIVE,1,1,1), pz%arm(1,DA_POSITIVE,1,1,1)/)
+    do dimension_index = 1, 3
+      call assert_close('fresh injection clears stale CM', moments(dimension_index), 0.)
+    end do
+    call clear_adjoint()
+    call initialise_moments(old_mass, stored_cm)
+    call restart_in_situ(obs, .false.)
+    call inject_in_situ(obs, adjoint_map, px, py, pz, origin, fu_opposite(dt), 0, 1, &
+                         node_mode=.true., whole_window=.true.)
+    call assert_close('threshold aggregate injection mass', &
+         adjoint_map%arm(1,DA_POSITIVE,1,1,1)/observation_scaling, old_mass+added_mass)
+    moments = (/px%arm(1,DA_POSITIVE,1,1,1), py%arm(1,DA_POSITIVE,1,1,1), pz%arm(1,DA_POSITIVE,1,1,1)/)
+    do dimension_index = 1, 3
+      call assert_close('threshold aggregate leaves moments intact', moments(dimension_index), stored_cm(dimension_index))
+    end do
+    call clear_adjoint()
+    ! The legacy instantaneous 3D path retains its prior moment semantics.
+    call initialise_moments(old_mass, stored_cm)
+    call restart_in_situ(obs, .true.)
+    call observe_in_situ(obs, state_map, px, py, buffer, cloud_metric_geometry_flag, int_missing, origin, zero_interval)
+    call inject_in_situ(obs, adjoint_map, px, py, pz, origin, zero_interval, 0, 1)
+    call assert_close('3D repeat injection mass', &
+         adjoint_map%arm(1,DA_POSITIVE,1,1,1)/observation_scaling, old_mass+added_mass)
+    moments = (/px%arm(1,DA_POSITIVE,1,1,1), py%arm(1,DA_POSITIVE,1,1,1), pz%arm(1,DA_POSITIVE,1,1,1)/)
+    do dimension_index = 1, 3
+      call assert_close('3D injection legacy moment', moments(dimension_index), stored_cm(dimension_index))
+    end do
+    write(*,*) 'nonzero mass with three moments, repeated injection, cancellation, threshold and 3D checked'
+  end subroutine check_injection_moments
+
+  subroutine initialise_moments(mass, cm)
+    real, intent(in) :: mass, cm(3)
+    adjoint_map%arm(1,DA_POSITIVE,1,1,1) = mass*observation_scaling
+    adjoint_map%ifColumnValid(DA_POSITIVE,1,1) = .true.
+    adjoint_map%ifGridValid(1,DA_POSITIVE) = .true.
+    px%arm(1,DA_POSITIVE,1,1,1) = cm(1)
+    py%arm(1,DA_POSITIVE,1,1,1) = cm(2)
+    pz%arm(1,DA_POSITIVE,1,1,1) = cm(3)
+  end subroutine initialise_moments
+
+  subroutine check_centre_conversion()
+    call assert_close('positive mass, negative centre', fu_advection_centre_from_moment(-.75, 3., .true.), -.25)
+    call assert_close('positive mass, positive centre', fu_advection_centre_from_moment(.75, 3., .true.), .25)
+    call assert_close('negative mass, negative centre', fu_advection_centre_from_moment(.75, -3., .true.), -.25)
+    call assert_close('negative mass, positive centre', fu_advection_centre_from_moment(-.75, -3., .true.), .25)
+    call assert_close('negative mass, upper bound', fu_advection_centre_from_moment(-3., -3., .true.), .5)
+    call assert_close('negative mass, lower bound', fu_advection_centre_from_moment(3., -3., .true.), -.5)
+    call assert_close('positive mass, upper bound', fu_advection_centre_from_moment(3., 3., .true.), .5)
+    call assert_close('positive mass, lower bound', fu_advection_centre_from_moment(-3., 3., .true.), -.5)
+    call assert_close('zero mass, signed mode', fu_advection_centre_from_moment(3., 0., .true.), 0.)
+    call assert_close('zero mass, ordinary mode', fu_advection_centre_from_moment(3., 0., .false.), 0.)
+    call assert_close('ordinary unbounded positive centre', fu_advection_centre_from_moment(3., 2., .false.), 1.5)
+    call assert_close('ordinary unbounded negative centre', fu_advection_centre_from_moment(-3., 2., .false.), -1.5)
+    write(*,*) 'advection centre conversion and clipping checked'
+  end subroutine check_centre_conversion
+
+  subroutine check_emission_cache()
+    ! The production cache functions must preserve the first grid cell,
+    ! every species/level, and vertical first moments without an in-band
+    ! mass marker. Unwritten NaN blocks must not modify live data.
+    real :: mass(2,2,2,1), mx(2,2,2,1), my(2,2,2,1), mz(2,2,2,1)
+    real :: mass_ref(2,2,2,1), z_ref(2,2,2,1)
+    real :: pure_cache(4,2,2,1), mixed_cache(8,2,2,1), single_cache(2,2,2,1)
+    logical :: restored
+    integer :: species_count
+
+    mass_ref = reshape((/3.5, 2.25, 0., 5., 7., 8., 1.5, 0.5/), shape(mass_ref))
+    z_ref = mass_ref*.01
+    mass = mass_ref
+    mx = 0.
+    my = 0.
+    mz = z_ref
+    pure_cache = F_NAN
+    restored = restore_emission_trajectory(pure_cache, mass, mx, my, mz)
+    if (restored .or. any(mass /= mass_ref) .or. any(mz /= z_ref) .or. &
+        any(mx /= 0.) .or. any(my /= 0.)) then
+      failures = failures + 1
+      write(*,*) 'FAIL unwritten emission cache was consumed or modified working fields'
+    end if
+    call store_emission_trajectory(pure_cache, mass, mx, my, mz)
+    mass = -99.
+    mx = -99.
+    my = -99.
+    mz = -99.
+    restored = restore_emission_trajectory(pure_cache, mass, mx, my, mz)
+    if (.not. restored .or. any(mass /= mass_ref) .or. any(mz /= z_ref) .or. &
+        any(mx /= 0.) .or. any(my /= 0.)) then
+      failures = failures + 1
+      write(*,*) 'FAIL pure pollen mass or Z moment replay'
+    end if
+
+    ! Also exercise the actual single-species pollen shape (cache has
+    ! two fields) and a valid all-zero stored mass, including cell one.
+    species_count = 1
+    mass = mass_ref
+    mz = z_ref
+    single_cache = F_NAN
+    call store_emission_trajectory(single_cache, mass(:species_count,:,:,:), &
+         mx(:species_count,:,:,:), my(:species_count,:,:,:), mz(:species_count,:,:,:))
+    mass = -99.
+    mz = -99.
+    restored = restore_emission_trajectory(single_cache, mass(:species_count,:,:,:), &
+         mx(:species_count,:,:,:), my(:species_count,:,:,:), mz(:species_count,:,:,:))
+    if (.not. restored .or. any(mass(:species_count,:,:,:) /= mass_ref(:species_count,:,:,:)) .or. &
+         any(mz(:species_count,:,:,:) /= z_ref(:species_count,:,:,:))) then
+      failures = failures + 1
+      write(*,*) 'FAIL first cell single-species pollen replay'
+    end if
+    mass = 0.
+    mz = 0.
+    call store_emission_trajectory(pure_cache, mass, mx, my, mz)
+    mass = 8.
+    mz = 8.
+    restored = restore_emission_trajectory(pure_cache, mass, mx, my, mz)
+    if (.not. restored .or. any(mass /= 0.) .or. any(mz /= 0.)) then
+      failures = failures + 1
+      write(*,*) 'FAIL stored zero pollen step not restored'
+    end if
+
+    ! A mixed source cache stores all three first moments. First cell
+    ! zero is legal even while other grid cells are emitting.
+    mass_ref(1,1,1,1) = 0.
+    mass = mass_ref
+    mx = -.125*mass_ref
+    my = .0625*mass_ref
+    mz = .03125*mass_ref
+    mixed_cache = F_NAN
+    call store_emission_trajectory(mixed_cache, mass, mx, my, mz)
+    mass = -99.
+    mx = -99.
+    my = -99.
+    mz = -99.
+    restored = restore_emission_trajectory(mixed_cache, mass, mx, my, mz)
+    if (.not. restored .or. any(mass /= mass_ref) .or. any(mx /= -.125*mass_ref) .or. &
+         any(my /= .0625*mass_ref) .or. any(mz /= .03125*mass_ref)) then
+      failures = failures + 1
+      write(*,*) 'FAIL mixed emission cache mass or moment replay'
+    end if
+    write(*,*) 'pollen and mixed emission trajectory maps checked, including positive and zero first cells'
+  end subroutine check_emission_cache
 
   subroutine check_trajectory()
     ! A small field with many time nodes forces disk spill, including a

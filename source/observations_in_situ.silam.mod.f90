@@ -520,7 +520,7 @@ contains
     integer :: ind_obs, iSeconds, ind_src, ix_obs, iy_obs, ilev_obs, isp_obs
     real ::  obs_val, mdl_val, inject_mass, mass_fract
     real :: cmX, cmY !! Station location with respect to the cell-center (+- 0.5)
-    real ::  mOld, mAdd ! mass in the map prior to inhection and it increment
+    real :: mOld, mAdd, mNew, old_fraction ! existing, added and combined mass
     integer :: isp_transp
     type(silja_interval) :: overlap
     real ::  fObsEnd,fObsDur,fOverStart,fOverEnd, fWeight
@@ -711,7 +711,33 @@ call msg('Fraction to inject:', fWeight )
           map_c%ifGridValid(1, ind_src) = .true.
           mOld = map_c%arm(isp_transp,ind_src,ilev_obs,ix_obs, iy_obs) !What is there
           mAdd = mass_fract*inject_mass !increment
-          map_c%arm(isp_transp,ind_src,ilev_obs,ix_obs, iy_obs)  = mOld + mAdd
+          mNew = mOld + mAdd
+          if (nodes .and. .not. aggregate) then
+            map_c%ifGridValid(ilev_obs, ind_src) = .true.
+            ! A cell-average residual adds a uniform distribution (zero raw
+            ! first moments). V5 stores the species mass centres, so retain
+            ! the previous raw moments and divide by the combined mass.
+            if (associated(map_px%arm) .and. associated(map_py%arm) .and. associated(map_pz%arm)) then
+              if (size(map_px%arm,1) == size(map_c%arm,1) .and. &
+                  & size(map_py%arm,1) == size(map_c%arm,1) .and. &
+                  & size(map_pz%arm,1) == size(map_c%arm,1)) then
+                if (mNew == 0. .or. mOld == 0.) then
+                  map_px%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs) = 0.
+                  map_py%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs) = 0.
+                  map_pz%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs) = 0.
+                else
+                  old_fraction = mOld / mNew
+                  map_px%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs) = &
+                       & old_fraction * map_px%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs)
+                  map_py%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs) = &
+                       & old_fraction * map_py%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs)
+                  map_pz%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs) = &
+                       & old_fraction * map_pz%arm(isp_transp,ind_src,ilev_obs,ix_obs,iy_obs)
+                end if
+              end if
+            end if
+          end if
+          map_c%arm(isp_transp,ind_src,ilev_obs,ix_obs, iy_obs) = mNew
         end if   ! mass_fract > 0
      end do   ! obs_species
 

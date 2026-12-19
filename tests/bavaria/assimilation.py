@@ -47,7 +47,6 @@ DX, DY = 0.05, 0.05
 EARTH_RADIUS = 6_378_000
 G5_MASS_RTOL = 0.01
 G5_MASS_ATOL = 1.0
-TLA_SENTINEL = 42.0
 lon = 8.525 + DX * np.arange(NX)
 lat = 47.025 + DY * np.arange(NY)
 UTC = timezone.utc
@@ -634,6 +633,13 @@ if acceptance == "A11":
             raise AssertionError(message)
 
     affinity = sorted(os.sched_getaffinity(0))
+    cpu_spec = os.environ.get("A11_CPUSET", "0,1,2,3")
+    if re.fullmatch(r"\d+(,\d+){3}", cpu_spec) is None:
+        message = (
+            f"BLOCKED A11: expected four explicit CPU IDs, got {cpu_spec}"
+        )
+        raise AssertionError(message)
+    requested_affinity = sorted(map(int, cpu_spec.split(",")))
     thread_names = (
         "OMP_NUM_THREADS",
         "OMP_THREAD_LIMIT",
@@ -643,12 +649,12 @@ if acceptance == "A11":
         "NUMEXPR_NUM_THREADS",
     )
     thread_limits = {name: os.environ.get(name) for name in thread_names}
-    if affinity != list(range(4)) or (
+    if affinity != requested_affinity or (
         list(thread_limits.values()) != ["4", "4", "1", "1", "1", "1"]
     ):
         message = (
-            f"BLOCKED A11: unexpected affinity {affinity} "
-            f"or thread limits {thread_limits}"
+            f"BLOCKED A11: affinity {affinity}, "
+            f"requested {requested_affinity}, thread limits {thread_limits}"
         )
         raise AssertionError(message)
     gnu_time = Path(
@@ -748,6 +754,7 @@ if acceptance == "A11":
         dry_fixture=str(a10_manifest),
         input_sha256=input_hashes,
         affinity=affinity,
+        requested_affinity=requested_affinity,
         thread_limits=thread_limits,
         network_response_bytes=0,
     )
@@ -1183,6 +1190,27 @@ if acceptance == "A11":
                 selections=APPLIED.findall(log),
                 fallbacks=FALLBACK.findall(log),
             )
+            first_trial_cost = float(
+                0.5
+                * np.sum(
+                    (
+                        (
+                            np.array(expected_by_purpose["ASSIM"])
+                            * (1 + epsilon)
+                            - observed_by_purpose["ASSIM"]
+                        )
+                        / OBS_SIGMA
+                    )
+                    ** 2
+                )
+            )
+            run_evidence["independent_first_trial_cost"] = first_trial_cost
+            if not np.isclose(
+                float(obs_cost), first_trial_cost, rtol=REL_OBS_TOL, atol=1e-10
+            ):
+                failures.append(
+                    f"{role}: unexpected first-trial observation cost"
+                )
             if (
                 not np.isclose(float(background_cost), 0)
                 or not np.isclose(float(total_cost), float(obs_cost))
@@ -1701,11 +1729,28 @@ if acceptance == "A11":
                     f"{role}: incorrect target-cell emission scaling"
                 )
             run_evidence["flux_difference_max"] = max(differences, default=0.0)
+            reference_replay = [
+                concentrations[stamp] * scale
+                for stamp in quarter_hour_concentration
+            ]
+            replay_signal = list(quarter_hour_concentration.values())
+            if not np.allclose(
+                replay_signal,
+                reference_replay,
+                rtol=REPLAY_RTOL,
+                atol=REPLAY_ATOL,
+            ):
+                failures.append(f"{role}: incorrect replay concentration")
+            replay_concentration_error = float(
+                np.max(np.abs(np.array(replay_signal) - reference_replay))
+            )
+            run_evidence["replay_concentration_difference_max"] = (
+                replay_concentration_error
+            )
             if role in covariance_roles:
                 # Source reports are at midstep; flux outputs use the
-                # right interval endpoint. The unscaled cached source
-                # total contains the 42 sentinel, absent from the map.
-                # Retain original and corrected log values.
+                # right interval endpoint. Check the raw source before
+                # control and the actual injected mass after control.
                 replay_marker = "Will do final forecast"
                 if log.count(replay_marker) != 1:
                     message = f"A11 {role}: missing unique replay marker"
@@ -1739,9 +1784,17 @@ if acceptance == "A11":
                 replay_times = {
                     stamp for stamp in quarter_hour_flux if stamp > spinup_end
                 }
-                if any(
-                    set(values) != replay_times
-                    for values in step_mass.values()
+                positive_reference_times = {
+                    stamp for stamp in replay_times if baseline_flux[stamp] > 0
+                }
+                # The legacy source reporter omits exactly zero steps;
+                # the scaled diagnostic reports every step explicitly.
+                if (
+                    set(step_mass["__scaled_src"]) != replay_times
+                    or not positive_reference_times.issubset(
+                        step_mass["__src"]
+                    )
+                    or not set(step_mass["__src"]).issubset(replay_times)
                 ):
                     message = (
                         f"A11 {role}: incomplete source or scaled mass log"
@@ -1758,7 +1811,10 @@ if acceptance == "A11":
                 )
                 timestep_area = cell_area * STEP.total_seconds()
                 raw_log = np.array(
-                    [step_mass["__src"][stamp] for stamp in ordered_times]
+                    [
+                        step_mass["__src"].get(stamp, 0.0)
+                        for stamp in ordered_times
+                    ]
                 )
                 scaled_log = np.array(
                     [
@@ -1778,12 +1834,11 @@ if acceptance == "A11":
                         for stamp in ordered_times
                     ]
                 )
-                raw_corrected = raw_log - TLA_SENTINEL
-                raw_times_scale = raw_corrected * scale
+                raw_times_scale = raw_log * scale
                 mass_comparisons = (
                     (
                         "unscaled log vs independent reference",
-                        raw_corrected,
+                        raw_log,
                         raw_reference,
                     ),
                     (
@@ -1827,9 +1882,8 @@ if acceptance == "A11":
                     "scale": scale,
                     "cell_area_m2": float(cell_area),
                     "steps": len(ordered_times),
-                    "unscaled_log_sentinel": TLA_SENTINEL,
                     "unscaled_reference_total": float(raw_reference.sum()),
-                    "unscaled_log_total_corrected": float(raw_corrected.sum()),
+                    "unscaled_log_total": float(raw_log.sum()),
                     "scaled_log_total": float(scaled_log.sum()),
                     "actual_flux_total": float(actual_output_mass.sum()),
                     "max_error_by_comparison": diagnostics,
@@ -1877,18 +1931,6 @@ if acceptance == "A11":
                     failures.append(
                         f"{role}: incomplete or zero emission tail"
                     )
-                reference_replay = [
-                    concentrations[stamp] * scale
-                    for stamp in quarter_hour_concentration
-                ]
-                replay_signal = list(quarter_hour_concentration.values())
-                if not np.allclose(
-                    replay_signal,
-                    reference_replay,
-                    rtol=REPLAY_RTOL,
-                    atol=REPLAY_ATOL,
-                ):
-                    failures.append(f"{role}: incorrect replay concentration")
                 run_evidence["tail"] = {
                     "analysis_end": analysis_end.isoformat(),
                     "forecast_end": case_end.isoformat(),
@@ -1897,10 +1939,8 @@ if acceptance == "A11":
                         baseline_flux[stamp] > 0 for stamp in tail_times
                     ),
                     "scale": scale,
-                    "maximum_concentration_difference": float(
-                        np.max(
-                            np.abs(np.array(replay_signal) - reference_replay)
-                        )
+                    "maximum_concentration_difference": (
+                        replay_concentration_error
                     ),
                 }
 

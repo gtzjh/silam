@@ -32,6 +32,7 @@ MODULE advection_eulerian
 
   public InitEulerAdvectionFields
   public advect_eulerian_cloud
+  public fu_advection_centre_from_moment
   public fu_if_bulk_eulerian_advection
   public euler_adv_input_needs
 
@@ -45,6 +46,20 @@ MODULE advection_eulerian
 
 
 CONTAINS
+
+  ! ****************************************************************
+
+  pure real function fu_advection_centre_from_moment(moment, mass, have_negatives) result(centre)
+    implicit none
+    real, intent(in) :: moment, mass
+    logical, intent(in) :: have_negatives
+
+    centre = 0.
+    if (abs(mass) > 0.) then
+      centre = moment / mass
+      if (have_negatives) centre = max(-0.5, min(0.5, centre))
+    end if
+  end function fu_advection_centre_from_moment
 
   ! ****************************************************************
 
@@ -326,32 +341,22 @@ CONTAINS
       type(Tmass_map), intent(inout) :: map_c, map_m1,  map_m2,  map_m3
       logical, intent(in) :: have_negatives
       integer :: ix,iy,iz,iSrc,isp
-      real :: fTmp
+      real :: mass
 
-      !$OMP PARALLEL default(shared) private(ix,iy,iz,iSrc,isp, ftmp)
+      !$OMP PARALLEL default(shared) private(ix,iy,iz,iSrc,isp, mass)
       !$OMP DO collapse(4)
       do iy = 1, ny_dispersion
         do ix = 1, nx_dispersion
           do iz = 1,nz_dispersion
            do isrc= 1, map_c%nSrc
             do isp = 1, map_c%nSpecies
-              if (abs(map_c%arm(isp,iSrc,iz,ix,iy)) > 0.) then 
-                 fTmp = map_m1%arm(isp,iSrc,iz,ix,iy) / map_c%arm(isp,iSrc,iz,ix,iy)
-                 if (have_negatives) fTmp = max(0.5,min(-0.5, fTmp))
-                 map_m1%arm(isp,iSrc,iz,ix,iy) = fTmp
-
-                 fTmp = map_m2%arm(isp,iSrc,iz,ix,iy) / map_c%arm(isp,iSrc,iz,ix,iy)
-                 if (have_negatives) fTmp = max(0.5,min(-0.5, fTmp))
-                 map_m2%arm(isp,iSrc,iz,ix,iy) = fTmp 
-
-                 fTmp = map_m3%arm(isp,iSrc,iz,ix,iy) / map_c%arm(isp,iSrc,iz,ix,iy)
-                 if (have_negatives) fTmp = max(0.5,min(-0.5, fTmp))
-                 map_m3%arm(isp,iSrc,iz,ix,iy) = fTmp 
-               else
-                  map_m1%arm(isp,iSrc,iz,ix,iy) = 0.
-                  map_m2%arm(isp,iSrc,iz,ix,iy) = 0.
-                  map_m3%arm(isp,iSrc,iz,ix,iy) = 0.
-               endif
+              mass = map_c%arm(isp,iSrc,iz,ix,iy)
+              map_m1%arm(isp,iSrc,iz,ix,iy) = &
+                   & fu_advection_centre_from_moment(map_m1%arm(isp,iSrc,iz,ix,iy), mass, have_negatives)
+              map_m2%arm(isp,iSrc,iz,ix,iy) = &
+                   & fu_advection_centre_from_moment(map_m2%arm(isp,iSrc,iz,ix,iy), mass, have_negatives)
+              map_m3%arm(isp,iSrc,iz,ix,iy) = &
+                   & fu_advection_centre_from_moment(map_m3%arm(isp,iSrc,iz,ix,iy), mass, have_negatives)
             end do
            end do 
           end do

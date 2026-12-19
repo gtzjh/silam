@@ -664,6 +664,92 @@ if acceptance == "A11":
         message = f"BLOCKED A11: GNU time unavailable at {gnu_time}"
         raise AssertionError(message)
 
+    reuse_spec = os.environ.get("A11_REUSE")
+    reuse_sums_spec = os.environ.get("A11_REUSE_SUMS")
+    reuse_root = Path(reuse_spec).resolve() if reuse_spec else None
+    previous_manifest = {}
+    previous_cases = {}
+    if bool(reuse_spec) != bool(reuse_sums_spec):
+        message = "BLOCKED A11: A11_REUSE and A11_REUSE_SUMS are a pair"
+        raise AssertionError(message)
+    if reuse_root is not None and reuse_sums_spec is not None:
+        reuse_sums = Path(reuse_sums_spec).resolve()
+        listed_paths = set()
+        for checksum_row in reuse_sums.read_text(
+            encoding="utf-8"
+        ).splitlines():
+            entry = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", checksum_row)
+            if entry is None:
+                message = "BLOCKED A11: invalid reuse checksum line"
+                raise AssertionError(message)
+            rel_path = Path(entry[2])
+            if (
+                rel_path.is_absolute()
+                or ".." in rel_path.parts
+                or rel_path in listed_paths
+            ):
+                message = (
+                    "BLOCKED A11: unsafe or duplicate reuse checksum path"
+                )
+                raise AssertionError(message)
+            listed_paths.add(rel_path)
+        tree_paths = list(reuse_root.rglob("*"))
+        if any(path.is_symlink() for path in tree_paths) or listed_paths != {
+            path.relative_to(reuse_root)
+            for path in tree_paths
+            if path.is_file()
+        }:
+            message = "BLOCKED A11: reuse checksum tree incomplete"
+            raise AssertionError(message)
+        verified_reuse = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+            [programs["sha256sum"], "--strict", "-c", str(reuse_sums)],
+            cwd=reuse_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        (evidence / "reuse-sha256-check.log").write_text(
+            verified_reuse.stdout, encoding="utf-8"
+        )
+        previous_manifest = json.loads(
+            (reuse_root / "manifest.json").read_text(encoding="utf-8")
+        )
+        previous_sha = previous_manifest["code_sha"]
+        if previous_manifest["acceptance"] != "A11" or not re.fullmatch(
+            r"[0-9a-f]{40}", previous_sha
+        ):
+            message = "BLOCKED A11: invalid reused model provenance"
+            raise AssertionError(message)
+        # Only a parser-level revision may retain the original binary.
+        # Model, template and native probe changes require new runs.
+        subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+            [
+                programs["git"],
+                "diff",
+                "--exit-code",
+                previous_sha,
+                "HEAD",
+                "--",
+                "source",
+                "build",
+                "ini",
+                "tests/bavaria/a11_observation.f90",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        previous_cases = previous_manifest["cases"]
+        with reuse_sums.open("rb") as stream:
+            checksum_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        result["reuse"] = {
+            "evidence": str(reuse_root),
+            "checksums": str(reuse_sums),
+            "checksums_sha256": checksum_digest,
+            "files_verified": len(listed_paths),
+            "model_code_sha": previous_sha,
+        }
+
     a10_candidates = sorted(
         (runs / "checks/A10").glob("forward-*/manifest.json")
     )
@@ -675,7 +761,14 @@ if acceptance == "A11":
     if not usable:
         message = f"BLOCKED A11: no passed A10 fixture under {runs}"
         raise AssertionError(message)
-    a10_manifest = usable[max(usable)]
+    a10_manifest = (
+        Path(previous_manifest["dry_fixture"])
+        if previous_manifest
+        else usable[max(usable)]
+    )
+    if a10_manifest not in usable.values():
+        message = "BLOCKED A11: original passed weather fixture is unavailable"
+        raise AssertionError(message)
     a10 = json.loads(a10_manifest.read_text(encoding="utf-8"))
     weather = a10_manifest.parent / "weather-dry"
     start = datetime.fromisoformat(a10["start"])
@@ -747,6 +840,7 @@ if acceptance == "A11":
         binary_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     result.update(
         code_sha=code_sha,
+        model_code_sha=previous_manifest.get("code_sha", code_sha),
         binary_sha256=binary_hash,
         python=sys.version,
         source_grid_cell=[int(iy), int(ix)],
@@ -758,6 +852,21 @@ if acceptance == "A11":
         thread_limits=thread_limits,
         network_response_bytes=0,
     )
+    if previous_manifest and any(
+        previous_manifest[key] != result[key]
+        for key in (
+            "binary_sha256",
+            "python",
+            "source_grid_cell",
+            "site_grid_cell",
+            "input_sha256",
+            "affinity",
+            "thread_limits",
+            "dry_fixture",
+        )
+    ):
+        message = "BLOCKED A11: reused binary, inputs or runtime differ"
+        raise AssertionError(message)
     source_template = Template(
         (source / "ini/src_pollen_birch.ini").read_text(encoding="utf-8")
     )
@@ -1136,43 +1245,114 @@ if acceptance == "A11":
                 stations_by_purpose[purpose] = window_stations
         ctl_file = case / "case.ctrl"
         ctl_file.write_text(ctl_text, encoding="utf-8")
-        (case / ".run-started").mkdir()
-        command = [str(gnu_time), "-v", str(binary), str(ctl_file)]
-        began = datetime.now(tz=UTC)
-        with (
-            (case / "run.log").open("x", encoding="utf-8") as stdout,
-            (case / "resources.log").open("x", encoding="utf-8") as stderr,
-        ):
-            completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-                command, cwd=case, stdout=stdout, stderr=stderr, check=False
+        model_case = case
+        original_run = previous_cases.get(role, {})
+        original_case = reuse_root / role if reuse_root is not None else None
+        if original_case is not None and original_run.get("exit") == 0:
+            original_inputs = {
+                path.name for path in case.iterdir() if path.is_file()
+            }
+            original_command = [
+                str(gnu_time),
+                "-v",
+                str(binary),
+                str(original_case / "case.ctrl"),
+            ]
+            if original_run["command"] != original_command or not all(
+                (original_case / name).is_file() for name in original_inputs
+            ):
+                message = (
+                    f"BLOCKED A11 {role}: reused command or inputs differ"
+                )
+                raise AssertionError(message)
+            for name in sorted(original_inputs):
+                expected_file = case / name
+                reused_file = original_case / name
+                if name == "mask.nc":
+                    with expected_file.open("rb") as stream:
+                        expected_hash = hashlib.file_digest(
+                            stream, "sha256"
+                        ).hexdigest()
+                    with reused_file.open("rb") as stream:
+                        old_hash = hashlib.file_digest(
+                            stream, "sha256"
+                        ).hexdigest()
+                    equivalent = expected_hash == old_hash
+                else:
+                    equivalent = expected_file.read_text(encoding="utf-8") == (
+                        reused_file.read_text(encoding="utf-8").replace(
+                            str(original_case), str(case)
+                        )
+                    )
+                if not equivalent:
+                    message = (
+                        f"BLOCKED A11 {role}: reused input differs: {name}"
+                    )
+                    raise AssertionError(message)
+            model_case = original_case
+            run_evidence = {
+                key: original_run[key]
+                for key in ("command", "started_utc", "exit", "finished_utc")
+            }
+            run_evidence["reused_case"] = str(model_case)
+            run_evidence["verified_inputs"] = sorted(original_inputs)
+            (case / "reused-from.json").write_text(
+                json.dumps(run_evidence, indent=2) + "\n", encoding="utf-8"
             )
-        run_evidence: dict[str, object] = {
-            "command": command,
-            "started_utc": began.isoformat(),
-            "exit": completed.returncode,
-            "finished_utc": datetime.now(tz=UTC).isoformat(),
-        }
+        else:
+            (case / ".run-started").mkdir()
+            command = [str(gnu_time), "-v", str(binary), str(ctl_file)]
+            began = datetime.now(tz=UTC)
+            with (
+                (case / "run.log").open("x", encoding="utf-8") as stdout,
+                (case / "resources.log").open("x", encoding="utf-8") as stderr,
+            ):
+                completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+                    command,
+                    cwd=case,
+                    stdout=stdout,
+                    stderr=stderr,
+                    check=False,
+                )
+            run_evidence = {
+                "command": command,
+                "started_utc": began.isoformat(),
+                "exit": completed.returncode,
+                "finished_utc": datetime.now(tz=UTC).isoformat(),
+            }
         outputs[role] = run_evidence
         result["cases"] = outputs
         manifest_path.write_text(
             json.dumps(result, indent=2) + "\n", encoding="utf-8"
         )
-        stdout_text = (case / "run.log").read_text(
+        stdout_text = (model_case / "run.log").read_text(
             encoding="utf-8", errors="replace"
         )
-        native = LOG_FILE.findall(stdout_text)
-        if len(native) != 1 or not (case / native[0].strip()).is_file():
-            message = (
-                f"BLOCKED A11 {role}: missing unique native log at {case}"
-            )
+        # SILAM writes the compile-time Git diff into its log before the
+        # serial/MPI runtime banner. Treat only runtime lines as events.
+        serial_banner = re.compile(r"(?m)^[ \t]*Serial version[ \t]*$")
+        stdout_banners = list(serial_banner.finditer(stdout_text))
+        if len(stdout_banners) != 1:
+            message = f"BLOCKED A11 {role}: missing unique stdout runtime"
             raise AssertionError(message)
-        log_path = case / native[0].strip()
+        native = LOG_FILE.findall(stdout_text[stdout_banners[0].end() :])
+        if len(native) != 1:
+            message = f"BLOCKED A11 {role}: missing unique native log name"
+            raise AssertionError(message)
+        log_path = (model_case / native[0].strip()).resolve()
+        if not log_path.is_file() or not log_path.is_relative_to(model_case):
+            message = f"BLOCKED A11 {role}: invalid native log path"
+            raise AssertionError(message)
         log = log_path.read_text(encoding="utf-8", errors="replace")
+        runtime_banner = list(serial_banner.finditer(log))
+        if len(runtime_banner) != 1:
+            message = f"BLOCKED A11 {role}: missing unique serial runtime"
+            raise AssertionError(message)
+        log = log[runtime_banner[0].end() :]
         run_evidence["native_log"] = str(log_path)
-        if completed.returncode:
-            failures.append(
-                f"{role}: model exit {completed.returncode} at {case}"
-            )
+        case_exit = run_evidence["exit"]
+        if case_exit:
+            failures.append(f"{role}: model exit {case_exit} at {model_case}")
         if role != "reference":
             cost_rows = COST.findall(log)
             norms = GRADIENT.findall(log)
@@ -1313,7 +1493,7 @@ if acceptance == "A11":
                         raise AssertionError(message)
                     _, _, low, high, mean = found[0]
                     final_files = sorted(
-                        (case / "iteration").glob(
+                        (model_case / "iteration").glob(
                             f"obs_final_{purpose.lower()}da_*.in_situ"
                         )
                     )
@@ -1439,7 +1619,7 @@ if acceptance == "A11":
                                 f"tolerance {tolerance:.6g} grains/m3"
                             )
 
-            iteration_dir = case / "iteration"
+            iteration_dir = model_case / "iteration"
             background_files = sorted(
                 iteration_dir.glob("background_da_*.grads")
             )
@@ -1581,7 +1761,11 @@ if acceptance == "A11":
                 selected_fields = sorted(
                     iteration_dir.glob(f"control_da_*_{applied:02}.grads")
                 )
-                if picked.is_file() and len(selected_fields) == 1:
+                if (
+                    picked.is_file()
+                    and len(selected_fields) == 1
+                    and picked.resolve().is_relative_to(model_case)
+                ):
                     analyses[role] = np.fromfile(picked, dtype="<f4").astype(
                         float
                     )
@@ -1601,7 +1785,7 @@ if acceptance == "A11":
         quarter_hour_flux = {}
         quarter_hour_concentration = {}
         actual_times = set()
-        for output_path in sorted((case / "hourly").glob("*.nc4")):
+        for output_path in sorted((model_case / "hourly").glob("*.nc4")):
             with Dataset(output_path) as nc:
                 time = nc.variables["time"]
                 dates = num2date(
@@ -1751,11 +1935,15 @@ if acceptance == "A11":
                 # Source reports are at midstep; flux outputs use the
                 # right interval endpoint. Check the raw source before
                 # control and the actual injected mass after control.
-                replay_marker = "Will do final forecast"
-                if log.count(replay_marker) != 1:
+                replay_markers = list(
+                    re.finditer(
+                        r"(?m)^4DVAR: Will do final forecast[ \t]*$", log
+                    )
+                )
+                if len(replay_markers) != 1:
                     message = f"A11 {role}: missing unique replay marker"
                     raise AssertionError(message)
-                final_log = log.split(replay_marker)[1]
+                final_log = log[replay_markers[0].end() :]
                 step_mass: dict[str, dict[datetime, float]] = {}
                 for mass_tag in ("__src", "__scaled_src"):
                     pattern = re.compile(

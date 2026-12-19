@@ -53,7 +53,6 @@ OBS_COLUMNS = 9
 BERLIN = ZoneInfo("Europe/Berlin")
 MIN_CALIBRATION_DAYS = 30
 DA_SEGMENTS = 2
-TRAJECTORY_RAW_SENTINEL = 42.0
 HOUR = timedelta(hours=1)
 STEP = timedelta(minutes=15)
 DAY = timedelta(days=1)
@@ -743,8 +742,6 @@ for yi, year in enumerate(years):
         raw_hourly = np.zeros(HOURS, dtype=np.float64)
         native_steps: set[datetime] = set()
         raw_steps: set[datetime] = set()
-        raw_sentinel_total = 0.0
-        raw_sentinel_hourly = np.zeros(HOURS, dtype=np.float64)
         trajectory = []
         for segment in segments:
             before, after = segment["before"], segment["after"]
@@ -838,21 +835,6 @@ for yi, year in enumerate(years):
                     step_times.add(stamp)
                     hour_index = (stamp - start) // HOUR
                     hourly_values[hour_index] += amount
-                    if (
-                        experiment == "EXP2"
-                        and lower == replay_start
-                        and hourly_values is raw_hourly
-                    ):
-                        if amount < TRAJECTORY_RAW_SENTINEL:
-                            parser.exit(
-                                1,
-                                f"{label}: missing trajectory sentinel "
-                                f"at {stamp}\n",
-                            )
-                        raw_sentinel_total += TRAJECTORY_RAW_SENTINEL
-                        raw_sentinel_hourly[hour_index] += (
-                            TRAJECTORY_RAW_SENTINEL
-                        )
                     segment_total += amount
                     segment_count += 1
                 if (
@@ -863,15 +845,6 @@ for yi, year in enumerate(years):
                         1,
                         f"{label}: incomplete post-scale native "
                         "injection logs\n",
-                    )
-                if (
-                    experiment == "EXP2"
-                    and lower == replay_start
-                    and hourly_values is raw_hourly
-                    and segment_count != (upper - lower) // STEP
-                ):
-                    parser.exit(
-                        1, f"{label}: incomplete raw replay source steps\n"
                     )
                 if hourly_values is native_hourly:
                     segment_injected = segment_total
@@ -951,37 +924,37 @@ for yi, year in enumerate(years):
         injected = float(native_hourly.sum())
         tolerance = max(1.0, 0.01 * injected)
         raw_native = float(raw_hourly.sum())
-        raw_unscaled = raw_native - raw_sentinel_total
         raw_hour_difference: float | str = "NA"
         scaled_hour_difference: float | str = "NA"
         if experiment == "EXP2":
-            if birch[0, 0] != 0:
-                parser.exit(
-                    1, f"{label}: trajectory sentinel source cell is active\n"
-                )
             raw_tolerance = max(1.0, 0.01 * float(prior_hourly.sum()))
             if native_receipt.get(
                 "trajectory_raw_sentinel_total"
-            ) != raw_sentinel_total or any(
-                not np.isclose(
-                    native_receipt[key], expected, atol=raw_tolerance, rtol=0
-                )
-                for key, expected in (
-                    ("raw_native_injected", raw_native),
-                    ("raw_native_unscaled", raw_unscaled),
-                )
+            ) != 0 or native_receipt.get(
+                "raw_native_injected"
+            ) != native_receipt.get("raw_native_unscaled"):
+                parser.exit(1, f"{label}: legacy biased raw source receipt\n")
+            if not np.isclose(
+                native_receipt["raw_native_injected"],
+                raw_native,
+                atol=raw_tolerance,
+                rtol=0,
             ):
                 parser.exit(1, f"{label}: raw source receipt mismatch\n")
+            # SILAM omits zero __src rows. Compare all values, including
+            # implicit zeros, directly with the sealed EXP1 grid.
+            if np.any((prior_hourly == 0) & (raw_hourly > 1.0)):
+                parser.exit(
+                    1, f"{label}: raw source in zero-emission EXP1 hour\n"
+                )
             raw_hour_difference = float(
-                np.max(np.abs(raw_hourly - raw_sentinel_hourly - prior_hourly))
+                np.max(np.abs(raw_hourly - prior_hourly))
             )
             scaled_hour_difference = float(
                 np.max(np.abs(native_hourly - scaled_prior_hourly))
             )
             if (
-                max(
-                    raw_hour_difference, abs(raw_unscaled - prior_hourly.sum())
-                )
+                max(raw_hour_difference, abs(raw_native - prior_hourly.sum()))
                 > raw_tolerance
             ):
                 parser.exit(1, f"{label}: raw source log differs from EXP1\n")
@@ -1037,8 +1010,8 @@ for yi, year in enumerate(years):
             "emission": float(totals[0]),
             "native_injected": injected,
             "raw_native_injected": raw_native,
-            "raw_native_unscaled": raw_unscaled,
-            "trajectory_raw_sentinel_total": raw_sentinel_total,
+            "raw_native_unscaled": raw_native,
+            "trajectory_raw_sentinel_total": 0,
             "max_raw_hourly_delta_from_exp1": raw_hour_difference,
             "max_scaled_hourly_delta_from_exp1": scaled_hour_difference,
             "dry_deposition": float(totals[1]),
@@ -1468,10 +1441,8 @@ manifest = {
     "calibration_stations": sorted(expected_ratios),
     "area_method": "6378000 m zonal chord x meridional arc",
     "balance_units": "number",
-    "exp2_raw_sentinel": (
-        "42 grains per final replay step, "
-        "excluded only from pre-scale comparison"
-    ),
+    "exp2_raw_diagnostic": "__src (unbiased; omitted zero steps are zero)",
+    "exp2_raw_sentinel": 0,
     "exp2_physical_diagnostic": "__scaled_src",
     "concentration_units": "number/m3",
     "spin_units": "number day/m3",

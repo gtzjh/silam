@@ -71,7 +71,7 @@ EXPECTED_CASES = 6
 PAIRED_DAYS = 2
 FIRST_OBS = 8
 state = np.zeros((80, 120))
-state[10, 10] = 0.5
+state[0, 0] = 0.5
 birch = state * 0.1
 calibration = fixture / "calibration"
 calibration.mkdir()
@@ -362,10 +362,10 @@ for year in years:
                 for first in range(0, HOURS + 1, 24):
                     field[first : first + 24] = 0
                 if prefix == "emf":
-                    field[pulse_index, 10, 10] = factor
+                    field[pulse_index, 0, 0] = factor
                 if prefix == "dd":
-                    field[pulse_index, 10, 11] = factor / 4
-        injected = factor * area[10] * 3600
+                    field[pulse_index, 0, 1] = factor / 4
+        injected = factor * area[0] * 3600
         dry = injected / 4
         outgoing = injected / 8
         garbage = injected / 16
@@ -425,7 +425,6 @@ for year in years:
             # The physical source logger includes every step, even zero.
             preheat_scaled: list[str] = []
             replay_scaled: list[str] = []
-            replay_raw: list[str] = []
             for step in range(HOURS * 4):
                 stamp = start + timedelta(seconds=450 + 900 * step)
                 amount = (
@@ -440,11 +439,6 @@ for year in years:
                 (preheat_scaled if stamp < split else replay_scaled).append(
                     scaled_row
                 )
-                if stamp >= split:
-                    replay_raw.append(
-                        f"POLLEN_BIRCH__src {stamp:%Y-%m-%d %H:%M:%S}.0 "
-                        f"{42 + amount / 2:.16g}\n"
-                    )
             # Include a distinct intervening optimization trajectory.
             native_text = (
                 before
@@ -457,7 +451,8 @@ for year in years:
                 + after
                 + "Will do final forecast\n"
                 + final_begin
-                + "".join(replay_raw)
+                + "\n".join(source_rows)
+                + "\n"
                 + "".join(replay_scaled)
                 + after
             )
@@ -505,15 +500,13 @@ for year in years:
                     "complete_hours": HOURS,
                     "native_log_sha256": native_digest,
                     "native_injected": injected,
-                    "raw_native_injected": injected / 2 + 42 * len(replay_raw)
+                    "raw_native_injected": injected / 2
                     if experiment == "EXP2"
                     else injected,
                     "raw_native_unscaled": injected / 2
                     if experiment == "EXP2"
                     else injected,
-                    "trajectory_raw_sentinel_total": 42 * len(replay_raw)
-                    if experiment == "EXP2"
-                    else 0,
+                    "trajectory_raw_sentinel_total": 0,
                     "native_residual": 0,
                     "grid_residual": 0,
                 }
@@ -615,6 +608,8 @@ actions = (
     "leakage",
     "missing_balance",
     "missing_scaled_step",
+    "missing_raw_injection",
+    "legacy_raw_bias",
     "complete",
 )
 for action in actions:
@@ -629,7 +624,12 @@ for action in actions:
             original + "DEBAMB POLLEN_BIRCH 2020 3 11 23 48 1 6\n",
             encoding="utf-8",
         )
-    elif action in {"missing_balance", "missing_scaled_step"}:
+    elif action in {
+        "missing_balance",
+        "missing_scaled_step",
+        "missing_raw_injection",
+        "legacy_raw_bias",
+    }:
         edited_case = (
             bad_case if action == "missing_balance" else fixture / "2020/EXP2"
         )
@@ -637,13 +637,25 @@ for action in actions:
         original = edited.read_text(encoding="utf-8")
         if action == "missing_balance":
             modified = original.split("========== INCOMING MASS REPORT")[0]
-        else:
+        elif action == "missing_scaled_step":
             missing_row = next(
                 line
                 for line in original.splitlines(keepends=True)
                 if "__scaled_src" in line
             )
             modified = original.replace(missing_row, "", 1)
+        elif action == "missing_raw_injection":
+            pre_replay, marker, replay = original.partition(
+                "Will do final forecast\n"
+            )
+            missing_row = next(
+                line
+                for line in replay.splitlines(keepends=True)
+                if "__src" in line
+            )
+            modified = pre_replay + marker + replay.replace(missing_row, "", 1)
+        else:
+            modified = original
         edited.write_text(modified, encoding="utf-8")
         # Reseal the log and receipt to reach the budget parser.
         seal = edited_case / "SHA256SUMS"
@@ -654,6 +666,11 @@ for action in actions:
         receipt_path = edited_case / "g4-g5.json"
         original_receipt = receipt_path.read_text(encoding="utf-8")
         changed_receipt = original_receipt.replace(old_digest, new_digest)
+        if action == "legacy_raw_bias":
+            legacy_receipt = json.loads(changed_receipt)
+            legacy_receipt["raw_native_injected"] += 42
+            legacy_receipt["trajectory_raw_sentinel_total"] = 42
+            changed_receipt = json.dumps(legacy_receipt) + "\n"
         receipt_path.write_text(changed_receipt, encoding="utf-8")
         seal.write_text(
             saved_seal.replace(old_digest, new_digest).replace(
@@ -683,7 +700,12 @@ for action in actions:
         withheld.rename(bad_case)
     elif action == "leakage":
         edited.write_text(original, encoding="utf-8")
-    elif action in {"missing_balance", "missing_scaled_step"}:
+    elif action in {
+        "missing_balance",
+        "missing_scaled_step",
+        "missing_raw_injection",
+        "legacy_raw_bias",
+    }:
         edited.write_text(original, encoding="utf-8")
         seal.write_text(saved_seal, encoding="utf-8")
         receipt_path.write_text(original_receipt, encoding="utf-8")
@@ -702,6 +724,8 @@ for action in actions:
             "missing_scaled_step": (
                 "incomplete post-scale native injection logs"
             ),
+            "missing_raw_injection": "raw source receipt mismatch",
+            "legacy_raw_bias": "legacy biased raw source receipt",
         }[action]
         if not (expected_error in call.stderr):
             message = call.stderr
@@ -746,6 +770,12 @@ for out in (evidence / "complete", runs / "evaluation"):
         message = "Expected six unique seasonal budgets"
         raise AssertionError(message)
     for row in balance_rows:
+        if (
+            row["trajectory_raw_sentinel_total"] != "0"
+            or row["raw_native_injected"] != row["raw_native_unscaled"]
+        ):
+            message = "Raw source contains a discarded trajectory offset"
+            raise AssertionError(message)
         if not (abs(float(row["residual"])) <= float(row["tolerance"])):
             message = "Mass balance residual exceeds tolerance"
             raise AssertionError(message)
@@ -770,7 +800,7 @@ for out in (evidence / "complete", runs / "evaluation"):
         if out == evidence / "complete":
             if not (
                 np.allclose(
-                    values[:, :, 10, 10], [3600, 7200, 3600], rtol=0, atol=TOL
+                    values[:, :, 0, 0], [3600, 7200, 3600], rtol=0, atol=TOL
                 )
             ):
                 message = "Seasonal flux integral mismatch"

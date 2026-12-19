@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 from string import Template
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
@@ -505,21 +506,24 @@ if acceptance == "A13":
 
 if acceptance == "A11":
     # Check analytic integration and ensure an incorrect result fails.
-    for duration in (24, 48):
-        count = duration * (HOUR // STEP) + 1
+    for analytic_hours in (24, 48):
+        count = analytic_hours * (HOUR // STEP) + 1
         for profile, expected_mean, series in (
             ("constant", 100.0, np.full(count, 100.0)),
             ("linear", 50.0, np.linspace(0.0, 100.0, count)),
         ):
             integrated = float(np.trapezoid(series, dx=1.0 / (count - 1)))
             if abs(integrated - expected_mean) > ABS_OBS_TOL:
-                message = f"A11 {profile} {duration} h: mean {integrated}"
+                message = (
+                    f"A11 {profile} {analytic_hours} h: mean {integrated}"
+                )
                 raise AssertionError(message)
             if abs(200.0 - integrated) <= max(
                 ABS_OBS_TOL, REL_OBS_TOL * integrated
             ):
                 message = (
-                    f"A11 {profile} {duration} h: accepted wrong mean 200"
+                    f"A11 {profile} {analytic_hours} h: "
+                    "accepted wrong mean 200"
                 )
                 raise AssertionError(message)
     result["synthetic"] = {
@@ -668,7 +672,6 @@ if acceptance == "A11":
     spinup_end = start + 120 * HOUR
     end = datetime.fromisoformat(a10["stop"]) - HOUR
     reference_end = end + STEP
-    da_hours = (end - spinup_end) // HOUR
     mask_path = data / "inputs/birch" / str(YEAR) / "mask.nc"
     input_paths = [a10_manifest, mask_path]
     input_paths.extend(
@@ -765,16 +768,111 @@ if acceptance == "A11":
         for spacing in EPSILONS
         for sign in (-1, 1)
     )
-    cases.append((0.0, "correlated"))
-    obs_windows = {
+    cases.extend(
+        (0.0, name)
+        for name in (
+            "correlated",
+            "boundary",
+            "tail-control",
+            "tail",
+            "clipped-gradient",
+        )
+    )
+    tail_roles = {"tail-control", "tail"}
+    covariance_roles = {"correlated", *tail_roles}
+    optimization_roles = covariance_roles | {"clipped-gradient"}
+    tail_duration = 2 * HOUR
+    obs_windows: dict[str, list[tuple[datetime, float]]] = {
         "ASSIM": [(end - 24 * HOUR, 24), (end, 24)],
         "EVAL": [(end - HOUR, 48), (end, 48)],
     }
-    instant_windows = {
+    instant_windows: dict[str, list[tuple[datetime, float]]] = {
         "ASSIM": [(end - 12 * HOUR, 0)],
         "EVAL": [(end - 6 * HOUR, 0)],
     }
+    boundary_windows: dict[str, list[tuple[datetime, float]]] = {
+        "ASSIM": [(end - 12 * HOUR, 23.875), (end, 0)],
+        "EVAL": [(spinup_end, 0), (end - 6 * HOUR, 0)],
+    }
     failures = []
+    # Link the probe against the objects used to build BIN. Prescribed
+    # states permit exact means and sub-hour instants independent of
+    # weather, and a direct native forward/transpose test.
+    probe_case = evidence / "native-observation"
+    probe_case.mkdir()
+    object_dir = Path(
+        os.environ.get("A11_OBJDIR", source / "obj/gnu")
+    ).resolve()
+    object_list = source / "build/silam_main.objects"
+    object_names = re.findall(
+        r"\$\(OBJDIR\)(\S+\.o)", object_list.read_text(encoding="utf-8")
+    )
+    probe_objects = [
+        str(object_dir / name)
+        for name in dict.fromkeys(object_names)
+        if name != "silam_main.o"
+    ]
+    options = dict(
+        ASSIGNMENT.findall(
+            (source / "build/options.gnu").read_text(encoding="utf-8")
+        )
+    )
+    compiler = shutil.which(options["F90C"].strip())
+    if (
+        compiler is None
+        or not probe_objects
+        or any(not Path(path).is_file() for path in probe_objects)
+    ):
+        message = "BLOCKED A11: missing model compiler or object files"
+        raise AssertionError(message)
+    probe_binary = probe_case / "observation-probe"
+    compile_command = [
+        compiler,
+        "-fcheck=all",
+        "-fopenmp",
+        "-ffree-line-length-none",
+        f"-I{object_dir}",
+        "-I/usr/include",
+        str(source / "tests/bavaria/a11_observation.f90"),
+        *probe_objects,
+        *shlex.split(options["LFLAGS"]),
+        "-o",
+        str(probe_binary),
+    ]
+    with (probe_case / "build.log").open("x", encoding="utf-8") as build_log:
+        compiled = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+            compile_command,
+            cwd=probe_case,
+            stdout=build_log,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    probe_evidence: dict[str, object] = {
+        "compile_command": compile_command,
+        "compile_exit": compiled.returncode,
+    }
+    result["native_observation"] = probe_evidence
+    if compiled.returncode:
+        failures.append(
+            f"native observation test failed to compile: {probe_case}"
+        )
+    else:
+        with (probe_case / "run.log").open("x", encoding="utf-8") as probe_log:
+            probe = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+                [str(probe_binary)],
+                cwd=probe_case,
+                stdout=probe_log,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        probe_evidence["exit"] = probe.returncode
+        if probe.returncode or "A11 native observation PASS" not in (
+            probe_case / "run.log"
+        ).read_text(encoding="utf-8"):
+            failures.append(f"native observation test failed: {probe_case}")
+    manifest_path.write_text(
+        json.dumps(result, indent=2) + "\n", encoding="utf-8"
+    )
     outputs: dict[str, dict[str, object]] = {}
     concentrations: dict[datetime, float] = {}
     baseline_flux: dict[datetime, float] = {}
@@ -783,7 +881,7 @@ if acceptance == "A11":
     analyses: dict[str, np.ndarray] = {}
     site_lat = float(lat[iy] + DY / 4)
     site_lon = float(lon[site_x] + DX / 4)
-    station_ids = ["A11A", "A11B", "A11C"]
+    station_ids = ["A11A", "A11B", "A11C", "A11D"]
     for epsilon, role in cases:
         if role == "correlated":
             gradient_field = grad_fields["base"]
@@ -834,7 +932,12 @@ if acceptance == "A11":
         case.mkdir()
         (case / "hourly").mkdir()
         (case / "iteration").mkdir()
-        case_end = reference_end if role == "reference" else end
+        analysis_end = end - tail_duration if role in tail_roles else end
+        case_end = {
+            "reference": reference_end,
+            "tail-control": analysis_end,
+        }.get(role, end)
+        case_da_hours = (analysis_end - spinup_end) // HOUR
         mask_file = case / "mask.nc"
         shutil.copyfile(mask_path, mask_file)
         with Dataset(mask_file, "r+") as nc:
@@ -869,10 +972,25 @@ if acceptance == "A11":
                 str(source / "ini/output_config_pollen.ini"), str(out_file)
             )
         )
-        windows = instant_windows if role == "instant" else obs_windows
+        windows = {
+            "instant": instant_windows,
+            "boundary": boundary_windows,
+        }.get(role, obs_windows)
+        if role in tail_roles:
+            windows = {
+                purpose: [
+                    (stamp - tail_duration, hours)
+                    for stamp, hours in definitions
+                ]
+                for purpose, definitions in obs_windows.items()
+            }
         if role != "reference":
             covariance = cov_text
-            if role != "correlated":
+            if role == "clipped-gradient":
+                covariance = covariance.replace(
+                    f"stdev_const = {COV_STDEV}", "stdev_const = 1000"
+                )
+            elif role not in covariance_roles:
                 covariance = covariance.replace(
                     "correlation_method = decomposition",
                     "correlation_method = none",
@@ -890,13 +1008,19 @@ if acceptance == "A11":
             replacements_by_key = {
                 "first_analysis_time": f"{spinup_end:%Y %m %d %H %M} 0.",
                 "last_analysis_time": f"{spinup_end:%Y %m %d %H %M} 0.",
-                "assimilation_window": f"{da_hours} hr",
-                "interval_between_assimilations": f"{da_hours} hr",
+                "assimilation_window": f"{case_da_hours} hr",
+                "interval_between_assimilations": f"{case_da_hours} hr",
                 "cov_setup_emission": str(cov_fixture),
                 "station_list": str(case / "stations.prn"),
                 "obs_data_assim": f"cnc number {case / 'assim.ts'}",
                 "obs_data_eval": f"cnc number {case / 'eval.ts'}",
-                "max_iterations": "8" if role == "correlated" else "0",
+                "max_iterations": (
+                    "1"
+                    if role == "clipped-gradient"
+                    else "8"
+                    if role in covariance_roles
+                    else "0"
+                ),
             }
             for key, value in replacements_by_key.items():
                 ctl_text, changed = re.subn(
@@ -919,48 +1043,79 @@ if acceptance == "A11":
                 window_stations = []
                 for index, (stop, duration) in enumerate(definitions):
                     start_obs = stop - duration * HOUR
-                    steps = (stop - start_obs) // STEP
-                    integration_times = [
-                        start_obs + offset * STEP
-                        for offset in range(steps + 1)
-                    ]
-                    physical = np.array(
-                        [concentrations[stamp] for stamp in integration_times]
-                    )
-                    if steps:
-                        reference = float(
-                            np.trapezoid(physical, dx=1.0 / steps)
+                    # Integrate the piecewise-linear physical state over
+                    # the interval endpoints and all internal nodes.
+                    integration_times = [start_obs]
+                    if duration:
+                        integration_times.extend(
+                            stamp
+                            for stamp in sorted(concentrations)
+                            if start_obs < stamp < stop
                         )
-                        # Reconstruct the current callback weights.
-                        weight = np.full(steps + 1, 2.0 / steps)
-                        weight[0] = 1.5 / steps
-                        weight[-1] = 0.5 / steps
+                        integration_times.append(stop)
+                    seconds = [
+                        (stamp - start).total_seconds()
+                        for stamp in integration_times
+                    ]
+                    reference_times = sorted(concentrations)
+                    physical = np.interp(
+                        seconds,
+                        [
+                            (stamp - start).total_seconds()
+                            for stamp in reference_times
+                        ],
+                        [concentrations[stamp] for stamp in reference_times],
+                    )
+                    if duration:
+                        reference = float(
+                            np.trapezoid(physical, x=seconds)
+                            / (stop - start_obs).total_seconds()
+                        )
                     else:
                         reference = float(physical[0])
-                        weight = np.ones(1)
-                    labelled = np.array(
-                        [
-                            concentrations[stamp + STEP]
-                            if stamp < end
-                            else 0.0
-                            for stamp in integration_times
-                        ]
-                    )
+                    # Retain the old callback prediction for diagnostic
+                    # comparisons of aligned windows.
+                    legacy_mean = None
+                    if (start_obs - start) % STEP == timedelta(0):
+                        steps = (stop - start_obs) // STEP
+                        if steps:
+                            weight = np.full(steps + 1, 2.0 / steps)
+                            weight[0] = 1.5 / steps
+                            weight[-1] = 0.5 / steps
+                        else:
+                            weight = np.ones(1)
+                        labelled = np.array(
+                            [
+                                concentrations[stamp + STEP]
+                                if stamp < end
+                                else 0.0
+                                for stamp in integration_times
+                            ]
+                        )
+                        legacy_mean = float(np.dot(weight, labelled))
                     lookup = int(index > 0 and duration == WINDOW_HOURS)
                     site = station_ids[lookup + (purpose == "EVAL")]
                     observation = float(np.float32(reference / 4))
                     window_stations.append(site)
-                    if reference <= 0:
+                    if reference <= 0 and stop != spinup_end:
                         failures.append(
                             f"{role} {purpose}: zero reference at {stop}"
                         )
                     records.append(
                         f"{site} {SPECIES} {stop:%Y %m %d %H} "
-                        f"{duration} {observation:.9g} {OBS_SIGMA:g}\n"
+                        f"{duration:g} {observation:.9g} {OBS_SIGMA:g}\n"
                     )
                     obs_values.append(observation)
                     physical_means.append(reference)
-                    callback_means.append(float(np.dot(weight, labelled)))
+                    callback_means.append(legacy_mean)
+                if role == "boundary":
+                    # Reject windows extending outside the DA interval.
+                    # Large observations expose inclusion in the cost.
+                    records.extend(
+                        f"A11D {SPECIES} {stamp:%Y %m %d %H} "
+                        f"24 100 {OBS_SIGMA:g}\n"
+                        for stamp in (spinup_end + HOUR, end + HOUR)
+                    )
                 (case / f"{purpose.lower()}.ts").write_text(
                     "".join(records), encoding="utf-8"
                 )
@@ -1038,7 +1193,7 @@ if acceptance == "A11":
                 failures.append(
                     f"{role}: missing state or emission reset evidence"
                 )
-            if role == "correlated":
+            if role in covariance_roles:
                 chosen = APPLIED.findall(log)
                 applied = int(chosen[0][1]) if len(chosen) == 1 else 0
                 if (
@@ -1050,12 +1205,70 @@ if acceptance == "A11":
                     failures.append(
                         f"{role}: no successful cost reduction and selection"
                     )
+            elif role == "clipped-gradient":
+                chosen = APPLIED.findall(log)
+                applied = int(chosen[0][1]) if len(chosen) == 1 else -1
+                if (
+                    FALLBACK.search(log)
+                    or len(WRITTEN.findall(log)) != 1
+                    or len(cost_rows) != MIN_MATCHING_STEPS
+                    or not 0 <= applied < len(cost_rows)
+                ):
+                    failures.append(f"{role}: missing clipped trial")
             elif len(cost_rows) != 1:
                 failures.append(
                     f"{role}: expected exactly one cost evaluation"
                 )
 
-            if role in {"base", "instant"}:
+            if role in tail_roles:
+                markers = list(
+                    re.finditer(r"Prepare TLA step, ind_step:\s*(\d+)", log)
+                )
+                step_events = []
+                for marker_index, marker in enumerate(markers):
+                    next_start = (
+                        markers[marker_index + 1].start()
+                        if marker_index + 1 < len(markers)
+                        else len(log)
+                    )
+                    step_log = log[marker.end() : next_start]
+                    step_events.append(
+                        (
+                            int(marker[1]),
+                            step_log.count("Storing emission massmap to TLA"),
+                            step_log.count(
+                                "Restoring emission massmap from TLA"
+                            ),
+                        )
+                    )
+                assimilation_steps = (analysis_end - spinup_end) // STEP
+                forecast_steps = (case_end - spinup_end) // STEP
+                expected_events: list[tuple[int, int, int]] = []
+                for evaluation in range(len(cost_rows)):
+                    trial_steps = (
+                        assimilation_steps if evaluation else forecast_steps
+                    )
+                    expected_events.extend(
+                        (index, int(evaluation == 0), int(evaluation > 0))
+                        for index in range(1, trial_steps + 1)
+                    )
+                    expected_events.extend(
+                        (index, 0, 1)
+                        for index in range(assimilation_steps, 0, -1)
+                    )
+                expected_events.extend(
+                    (index, 0, 1) for index in range(1, forecast_steps + 1)
+                )
+                run_evidence["trajectory"] = {
+                    "analysis_steps": assimilation_steps,
+                    "forecast_steps": forecast_steps,
+                    "events": step_events,
+                    "expected_events": expected_events,
+                }
+                if step_events != expected_events:
+                    failures.append(f"{role}: incomplete trajectory coverage")
+
+            if role in {"base", "instant", "boundary"}:
                 stats = OBS_STATS.findall(log)
                 for purpose, definitions in windows.items():
                     found = [row for row in stats if row[0] == purpose]
@@ -1109,11 +1322,18 @@ if acceptance == "A11":
                         ):
                             message = f"A11 {role}: bad {purpose} station/time"
                             raise AssertionError(message)
+                        # The dump rounds duration to 0.01 hours; allow
+                        # the two possible nearest values for a tie.
+                        dump_duration = round(duration, 2)
+                        half_rounding = 0.0051 if role == "boundary" else 0
                         if not np.allclose(
                             [float(row[6]), float(row[-1])],
-                            [duration, OBS_SIGMA**2],
+                            [
+                                duration if half_rounding else dump_duration,
+                                OBS_SIGMA**2,
+                            ],
                             rtol=0,
-                            atol=0,
+                            atol=[half_rounding, 0],
                         ):
                             message = f"A11 {role}: bad {purpose} interval"
                             raise AssertionError(message)
@@ -1165,10 +1385,13 @@ if acceptance == "A11":
                         ],
                         "measured_grains_per_m3": measured,
                         "physical_trapezoid": expected_means,
-                        "current_callback_weights": source_replay,
-                        "callback_absolute_errors": np.abs(
-                            np.array(measured) - source_replay
-                        ).tolist(),
+                        "legacy_callback_prediction": source_replay,
+                        "legacy_callback_absolute_errors": [
+                            None if old is None else abs(model_value - old)
+                            for model_value, old in zip(
+                                measured, source_replay, strict=True
+                            )
+                        ],
                     }
                     for model_value, reference, (stamp, duration) in zip(
                         measured, expected_means, definitions, strict=True
@@ -1254,7 +1477,74 @@ if acceptance == "A11":
                     f"{role}: background or initial control differs from 1"
                 )
             grad_fields[role] = gradient - background
-            if role == "correlated" and len(WRITTEN.findall(log)) == 1:
+            if role == "clipped-gradient":
+                # The oversized covariance proposes a negative raw
+                # factor at the sole emitting cell. Its physical field
+                # is zero, so the observation
+                # cost is flat and the gradient consists solely of the
+                # background derivative. Its physical-space dump must
+                # equal the raw trial field, including negative values.
+                trial_fields = []
+                for field_prefix in ("control", "gradient"):
+                    candidates = sorted(
+                        iteration_dir.glob(f"{field_prefix}_da_*_01.grads")
+                    )
+                    if len(candidates) != 1:
+                        message = f"A11 {role}: missing trial {field_prefix}"
+                        raise AssertionError(message)
+                    trial_fields.append(
+                        np.fromfile(candidates[0], dtype="<f4")
+                        .astype(float)
+                        .reshape(NY, NX)
+                    )
+                raw_control, raw_gradient = trial_fields[0], trial_fields[1]
+                clipped_target = float(raw_control[iy, ix])
+                zero_cost = float(
+                    0.5
+                    * np.sum(
+                        (np.array(observed_by_purpose["ASSIM"]) / OBS_SIGMA)
+                        ** 2
+                    )
+                )
+                assimilation_stats = [
+                    row for row in OBS_STATS.findall(log) if row[0] == "ASSIM"
+                ]
+                if (
+                    len(cost_rows) != MIN_MATCHING_STEPS
+                    or cost_rows[1][0] != "1"
+                    or len(assimilation_stats) != MIN_MATCHING_STEPS
+                    or int(assimilation_stats[1][1]) != len(windows["ASSIM"])
+                ):
+                    message = f"A11 {role}: missing trial cost or statistics"
+                    raise AssertionError(message)
+                if (
+                    clipped_target >= -REPLAY_ATOL
+                    or not np.isclose(
+                        float(cost_rows[1][1]),
+                        zero_cost,
+                        rtol=3e-5,
+                        atol=1e-10,
+                    )
+                    or not np.allclose(
+                        list(map(float, assimilation_stats[1][2:])),
+                        0,
+                        rtol=0,
+                        atol=1e-10,
+                    )
+                    or not np.allclose(
+                        raw_control, raw_gradient, rtol=1e-6, atol=1e-6
+                    )
+                ):
+                    failures.append(f"{role}: clipped observation gradient")
+                run_evidence["clipped_gradient"] = {
+                    "raw_target_control": clipped_target,
+                    "expected_observation_cost": zero_cost,
+                    "actual_observation_cost": float(cost_rows[1][1]),
+                    "gradient_minus_background_max": float(
+                        np.max(np.abs(raw_gradient - raw_control))
+                    ),
+                }
+            if role in optimization_roles and len(WRITTEN.findall(log)) == 1:
                 picked = Path(WRITTEN.findall(log)[0])
                 selected_fields = sorted(
                     iteration_dir.glob(f"control_da_*_{applied:02}.grads")
@@ -1277,6 +1567,7 @@ if acceptance == "A11":
 
         # Quarter-hour output records the forward or selected replay.
         quarter_hour_flux = {}
+        quarter_hour_concentration = {}
         actual_times = set()
         for output_path in sorted((case / "hourly").glob("*.nc4")):
             with Dataset(output_path) as nc:
@@ -1352,6 +1643,7 @@ if acceptance == "A11":
                         )
                         raise AssertionError(message)
                     quarter_hour_flux[stamp] = amount
+                    quarter_hour_concentration[stamp] = ground
                     if role == "reference":
                         concentrations[stamp] = ground
                         baseline_flux[stamp] = amount
@@ -1405,9 +1697,71 @@ if acceptance == "A11":
                     f"{role}: incorrect target-cell emission scaling"
                 )
             run_evidence["flux_difference_max"] = max(differences, default=0.0)
+            if role in tail_roles:
+                tail_times = [
+                    stamp
+                    for stamp in sorted(quarter_hour_flux)
+                    if analysis_end < stamp <= case_end
+                ]
+                expected_tail_count = (case_end - analysis_end) // STEP
+                if len(tail_times) != expected_tail_count or (
+                    expected_tail_count
+                    and not any(
+                        baseline_flux[stamp] > 0 for stamp in tail_times
+                    )
+                ):
+                    failures.append(
+                        f"{role}: incomplete or zero emission tail"
+                    )
+                reference_replay = [
+                    concentrations[stamp] * scale
+                    for stamp in quarter_hour_concentration
+                ]
+                replay_signal = list(quarter_hour_concentration.values())
+                if not np.allclose(
+                    replay_signal,
+                    reference_replay,
+                    rtol=REPLAY_RTOL,
+                    atol=REPLAY_ATOL,
+                ):
+                    failures.append(f"{role}: incorrect replay concentration")
+                run_evidence["tail"] = {
+                    "analysis_end": analysis_end.isoformat(),
+                    "forecast_end": case_end.isoformat(),
+                    "steps": len(tail_times),
+                    "positive_flux_steps": sum(
+                        baseline_flux[stamp] > 0 for stamp in tail_times
+                    ),
+                    "scale": scale,
+                    "maximum_concentration_difference": float(
+                        np.max(
+                            np.abs(np.array(replay_signal) - reference_replay)
+                        )
+                    ),
+                }
+
         manifest_path.write_text(
             json.dumps(result, indent=2) + "\n", encoding="utf-8"
         )
+
+    # A longer forecast must preserve the original window's cost,
+    # gradient and selected control.
+    failures.extend(
+        f"tail: changed assimilation {key}"
+        for key in ("cost_evaluations", "gradient_norms", "selections")
+        if outputs["tail"][key] != outputs["tail-control"][key]
+    )
+    if (
+        not np.allclose(
+            grad_fields["tail"],
+            grad_fields["tail-control"],
+            rtol=1e-6,
+            atol=1e-9,
+        )
+        or not tail_roles.issubset(analyses)
+        or not np.array_equal(analyses["tail"], analyses["tail-control"])
+    ):
+        failures.append("tail: original window gradient or control changed")
 
     correlated = grad_fields["correlated"]
     diagonal = float(correlated[iy, ix])

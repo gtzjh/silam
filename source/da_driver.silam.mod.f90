@@ -140,7 +140,7 @@ contains
     character(len=*), parameter :: sub_name = 'run_xdvar_seq'
     type(t_tla_trajectory), target :: tla_traj_missing
     real, dimension(1) :: dummyarr
-    logical :: ifProgressFile
+    logical :: ifProgressFile, if_last_analysis
     integer :: assimilations_total,  assimilations_failed
     
     cloud => model%cloud
@@ -234,6 +234,12 @@ contains
       call update_da_outdir(model_integr, simrules_3d%darules, now)
       if (error) return
       !
+      ! Determine the coming forecast horizon before assimilation. Sources that
+      ! only emit once need their first forward trajectory to cover this period.
+      time_forecast_end = now + darules%interval_btwn_assim
+      if_last_analysis = time_forecast_end > darules%last_analysis_time
+      if (if_last_analysis) time_forecast_end = end_time
+      !
       ! The assimilation itself: minimization of the deviation from obs
       !      
       if (darules%method == flag_3dvar) then
@@ -281,10 +287,8 @@ contains
       
 
       !! Period for coming forecast
-      time_forecast_end =  now + model%rules%darules%interval_btwn_assim
-      if (time_forecast_end  > darules%last_analysis_time) then
+      if (if_last_analysis) then
         call da_msg('Last analysis done')
-        time_forecast_end = end_time
         simrules_integr%if_finalize = .true.
         call da_msg('Will do final forecast')
       end if
@@ -453,7 +457,13 @@ contains
       model_3dvar%rules%darules%da_begin = now
       model_3dvar%rules%startTime = now
 
-      call run_4dvar(model_3dvar, background, analysis, bgr_cov)
+      if (assimilations_total == 0 .and. if_last_analysis) then
+        ! Only a single analysis can reuse a stored non-reentrant source trajectory.
+        call run_4dvar(model_3dvar, background, analysis, bgr_cov, &
+                     & forecast_length=time_forecast_end-now)
+      else
+        call run_4dvar(model_3dvar, background, analysis, bgr_cov)
+      endif
 
       call set_bgr_cov_ptr(analysis, bgr_cov)
 
@@ -464,7 +474,7 @@ contains
   
   !***********************************************************************************
   
-  subroutine run_4dvar(model, background_in, analysis_out, bgr_cov_out)
+  subroutine run_4dvar(model, background_in, analysis_out, bgr_cov_out, forecast_length)
     implicit none
     ! imported: 
     type(model_container), intent(inout), target :: model
@@ -472,6 +482,7 @@ contains
     type(da_control), intent(in), optional :: background_in
     type(da_control), intent(out), optional :: analysis_out
     type(t_background_covariance), intent(out), optional :: bgr_cov_out
+    type(silja_interval), intent(in), optional :: forecast_length
 
     type(da_control) :: control, gradient, background
     real :: cost
@@ -487,6 +498,8 @@ contains
     type(silam_pollution_cloud), pointer :: cloud_adj =>null()
     type(Tsilam_namelist) :: nl_dummy
     integer, save :: num_timesteps_prev = -1
+    integer :: n_trajectory_steps
+    type(silja_interval) :: first_forward_period
     type(DA_rules), pointer :: pDA_rules
     type(TMass_map), pointer :: mapConc
 
@@ -505,7 +518,7 @@ contains
                         & pDA_rules%DA_begin, pDA_rules%assim_window, pDA_rules%obs_files, &
                         & pDA_rules%num_obs_files_assim, pDA_rules%num_obs_files_eval, &
                         & fu_species_transport(model%cloud), &
-                        & fu_species_optical(model%cloud), model%obs_ptr)
+                        & fu_species_optical(model%cloud), model%obs_ptr, complete_in_situ_windows=.true.)
     if (error) return
 
     call da_msg('===========================================================')
@@ -590,6 +603,7 @@ contains
     ! Init TLA at the first entry (num_timesteps_prev = -1 at initialization)
     ! or if the number of assimilation timesteps has changed - seemingly, never the case now
     !
+    first_forward_period = model%rules%periodToCompute
     if (num_timesteps_prev /= fu_nbr_of_timesteps(model%rules)) then
       !
       ! TLA can be requested for chemistry and for emission
@@ -600,11 +614,23 @@ contains
       call add_tla_emission(model%source, model%tla_traj, size(mapConc%arM, 1))
       if (error .or. .not. defined(model%tla_traj)) return
       !
+      ! Pollen's phenology advances irreversibly during the first forward run.
+      ! Cache the entire forecast's original emissions before any adjoint or replay
+      ! can modify the diagnostic fields. The observation window is unchanged.
+      if (present(forecast_length)) then
+        if (if_store_forward(model%tla_traj) .and. forecast_length > first_forward_period) then
+          first_forward_period = forecast_length
+          call da_msg('Store emission trajectory through ' // &
+                    & trim(fu_str(model%rules%startTime + first_forward_period)))
+        endif
+      endif
+      n_trajectory_steps = abs(first_forward_period / model%rules%timestep) + 1
+      !
       ! get the storage space
       !
       mapConc => fu_concMM_ptr(model%cloud)
       call alloc_tla_trajs(model%tla_traj, mapConc%nx, mapConc%ny, mapConc%n3d, &
-                         & fu_nbr_of_timesteps(model%rules), 10000000000_8 / smpi_adv_tasks, & 
+                         & n_trajectory_steps, 10000000000_8 / smpi_adv_tasks, &
                          & model%rules%darules%outputdir ) 
                        !!! Keep 10G memory storage for all memebers together
       if (error) return
@@ -648,13 +674,14 @@ contains
     select case(model%rules%darules%numerics%searchMethod)
       case (steepest_descent_flag)
         call msg('4DVar steepest descent')
-        call steepest(model, model_adj, control, background, bgr_cov, report_iterates=.true.)
+        call steepest(model, model_adj, control, background, bgr_cov, &
+                     & report_iterates=.true., first_forward_period=first_forward_period)
       case (m1qn3_flag)
         call msg('4DVAR m1qn3')
-        call quasi_newton(model, model_adj, control, background, bgr_cov, .true.)
+        call quasi_newton(model, model_adj, control, background, bgr_cov, .true., first_forward_period)
       case (l_bfgs_b_flag)
         call msg('4DVAR l_bfgs_b')
-        call l_bfgs_b(model, model_adj, control, background, bgr_cov, .true.)
+        call l_bfgs_b(model, model_adj, control, background, bgr_cov, .true., first_forward_period)
       case default
         call set_error('Strange search method', 'run_4dvar')
         return
@@ -880,7 +907,7 @@ contains
                         & pDA_rules%DA_begin, pDA_rules%assim_window, pDA_rules%obs_files, &
                         & pDA_rules%num_obs_files_assim, pDA_rules%num_obs_files_eval, &
                         & fu_species_transport(model%cloud), &
-                        & fu_species_optical(model%cloud), model%obs_ptr)
+                        & fu_species_optical(model%cloud), model%obs_ptr, complete_in_situ_windows=.true.)
     if (error) return
 
     call init_control_from_cloud(background, cloud, darules, physical_space, 0.0)
@@ -1009,13 +1036,14 @@ contains
 
   !*****************************************************************************
 
-  subroutine steepest(model, model_adj, control, background, bgr_cov, report_iterates)
+  subroutine steepest(model, model_adj, control, background, bgr_cov, report_iterates, first_forward_period)
     implicit none
     type(model_container), intent(inout) :: model, model_adj
     type(da_control), intent(inout) :: control
     type(da_control), intent(in) :: background
     type(t_background_covariance), intent(in) :: bgr_cov
     logical, intent(in) :: report_iterates
+    type(silja_interval), intent(inout), optional :: first_forward_period
 
     type(da_control) :: control_linesearch, gradient
     integer :: ii, iter, iline, n_obs_values, control_size, outputlev, iPurpose, itercount
@@ -1058,7 +1086,8 @@ contains
     strCount = 'initial forward run'
     call start_count(chCounterNm = strCount)
 
-    call evaluate(control, background, bgr_cov, model, cost_obs, cost_bgr, cost, mdl_obs_values)
+    call evaluate(control, background, bgr_cov, model, cost_obs, cost_bgr, cost, mdl_obs_values, &
+                & first_forward_period)
     if (error) return
     if (outputlev > da_out_none_flag) then
       chOutFNm = fu_next_obs_file(output_dir, model%rules%darules%da_begin, 1)
@@ -1231,13 +1260,14 @@ contains
 
   !**********************************************************************************
 
-  subroutine quasi_newton(model, model_adj, control, background, bgr_cov, report_iterates)
+  subroutine quasi_newton(model, model_adj, control, background, bgr_cov, report_iterates, first_forward_period)
     implicit none
     type(model_container), intent(inout) :: model, model_adj
     type(da_control), intent(inout) :: control
     type(da_control), intent(in) :: background
     type(t_background_covariance), intent(in) :: bgr_cov
     logical, intent(in) :: report_iterates
+    type(silja_interval), intent(inout), optional :: first_forward_period
 
     real :: refcost
     integer :: stat, iter, iz(5), nsubiter = 3000, iterstat, &
@@ -1324,7 +1354,7 @@ contains
       copy2sp_cnt = copy2sp_cnt + count2 - count1
 
       call evaluate(control, background, bgr_cov, model, cost_obs(:,iter), &
-                     & cost_bgr(:,iter), costs(iter), mdl_obs_values)
+                     & cost_bgr(:,iter), costs(iter), mdl_obs_values, first_forward_period)
       CALL SYSTEM_CLOCK(count1)
        eval_cnt =  eval_cnt + count1 - count2
       if (error) return
@@ -1506,7 +1536,7 @@ contains
 
   !**********************************************************************************************
   
-  subroutine l_bfgs_b(model, model_adj, control, background, bgr_cov, report_iterates)
+  subroutine l_bfgs_b(model, model_adj, control, background, bgr_cov, report_iterates, first_forward_period)
     !
     ! Runs BFGS assimilation algorithm for 4D-VAR
     !
@@ -1519,6 +1549,7 @@ contains
     type(da_control), intent(in) :: background
     type(t_background_covariance), intent(in) :: bgr_cov
     logical, intent(in) :: report_iterates
+    type(silja_interval), intent(inout), optional :: first_forward_period
 
     ! Local variables
     integer :: best_iter, eval_count
@@ -1663,7 +1694,8 @@ contains
 !        if (task(1:2) == 'FG') then   ! <<<<<<-----------------------------------------------
           !! New evaluation and gradient requested -- calculate it!
           call evaluate(control, background, bgr_cov, model, &
-                      & cost_obs(:,iterCost), cost_bgr(:,iterCost), cost(iterCost), mdl_obs_values)
+                      & cost_obs(:,iterCost), cost_bgr(:,iterCost), cost(iterCost), mdl_obs_values, &
+                      & first_forward_period)
           if (error) return
           !
           ! The forward run has finished, report costs for assimilated sites and, if any, evaluation ones
@@ -1889,7 +1921,7 @@ contains
   !************************************************************************************
 
   subroutine evaluate(control, background, bgr_cov, model, cost_obs, cost_bgr, cost_total, &
-                    & mdl_obs_values)
+                    & mdl_obs_values, first_forward_period)
     !
     ! Runs the forward model and gets its predictions at the observation points
     !
@@ -1901,7 +1933,9 @@ contains
     
     real, intent(out) :: cost_total
     real, dimension(:), intent(out) :: cost_obs, cost_bgr, mdl_obs_values
-    
+    type(silja_interval), optional, intent(inout) :: first_forward_period
+
+    type(silja_interval) :: normal_period
     real, dimension(:), pointer :: control_values, obs_values, variance, bgr_values
     integer :: ii,jj
     integer, dimension(2) :: n_obs
@@ -1921,7 +1955,17 @@ contains
     !
     ! Run the model and get observations from it
     !
+    if (present(first_forward_period)) then
+      normal_period = model%rules%periodToCompute
+      model%rules%periodToCompute = first_forward_period
+    endif
     call obs_from_mdl(control_physical, model, mdl_obs_values)
+    if (present(first_forward_period)) then
+      ! Only the first forward run prepares the additional trajectory steps.
+      ! All subsequent trials and adjoints use the original assimilation period.
+      model%rules%periodToCompute = normal_period
+      first_forward_period = normal_period
+    endif
     if (error) return
     call msg("mdl_obs_values ASSIM from model, nobs="//trim(fu_str(n_obs(1)))//": min, max, mean", &
            & (/minval(mdl_obs_values(1:n_obs(1))), maxval(mdl_obs_values(1:n_obs(1))), &
@@ -2003,15 +2047,27 @@ contains
 
     integer :: idim, ii
     
-    real, dimension(:), pointer :: grad_ptr, control_ptr
+    real, dimension(:), pointer :: grad_ptr, control_ptr, physical_emission_ptr
+    logical, dimension(:), allocatable :: negative_emission
     integer(kind=8) :: count1, count2, count3
 
     if (.not. defined(control_physical)) then
       call init_control_from_cloud(control_physical, model%cloud, model%rules%darules, physical_space)
       if (error) return
     end if
-    !call to_physical(control, background, control_physical)
-    !if (error) return
+    ! The forward emission processor clips negative physical multipliers to zero.
+    ! Reconstruct the current raw multipliers and save the mask before the adjoint
+    ! overwrites control_physical with the physical-space gradient.
+    if (fu_have_emission_xy(fu_mode(control)) .or. fu_have_emission_zt(fu_mode(control))) then
+      call to_physical(control, background, control_physical)
+      if (error) return
+      if (smpi_adv_rank == 0) then
+        physical_emission_ptr => fu_emission_ptr(control_physical)
+        if (error) return
+        allocate(negative_emission(size(physical_emission_ptr)))
+        negative_emission = physical_emission_ptr < 0.0
+      endif
+    endif
 
     CALL SYSTEM_CLOCK(count1)
     call get_obs_grad(model, control_physical)
@@ -2022,6 +2078,11 @@ contains
     ! Gradient is now in physical space: M*H*(y-HMx)
     !
     if (error) return
+    if (allocated(negative_emission)) then
+      ! Chain rule for clipping, using the non-negative-side derivative at zero.
+      physical_emission_ptr => fu_emission_ptr(control_physical)
+      where (negative_emission) physical_emission_ptr = 0.0
+    endif
     ! Apply the inverse square root of B:
     call to_control(control_physical, gradient)
     CALL SYSTEM_CLOCK(count3)

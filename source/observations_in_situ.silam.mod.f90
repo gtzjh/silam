@@ -25,6 +25,7 @@ module observations_in_situ
 
   public inject_in_situ
   public observe_in_situ
+  public fu_in_situ_time_weight
   public observe_eruption
 
   public fu_initInSituObservation
@@ -172,7 +173,8 @@ module observations_in_situ
      ! In forward run, it runs from 1 to dataLength, and the opposite in the adjoint
      ! case.
      integer :: observationTimestep = 1
-     integer :: time_direction
+     integer :: time_direction = forwards
+     type(silja_interval) :: max_duration = zero_interval
      ! Volume of the grid cell, for conversion from mass to concentration (only if geometrical metric used).
      real :: cell_volume
   end type inSituObservation
@@ -203,7 +205,7 @@ contains
                                   & n_values, variance_flag, ifmmr,&
                                   & ind_obs2transp, scale_transp2obs, nSpecies, &
                                   & station, &
-                                  & vertical, tag) &
+                                  & vertical, tag, node_mode) &
                                   & result(newObservation)
     implicit none
     ! input
@@ -219,6 +221,7 @@ contains
     type(observationStation), intent(in), target:: station
     type(silam_vertical), intent(in) :: vertical
     character(len=*), intent(in) :: tag
+    logical, optional, intent(in) :: node_mode
 
     type(inSituObservation) :: newObservation
 
@@ -237,6 +240,9 @@ contains
     newObservation%durations = durations(1:n_values)
     newObservation%obsData = obsData(1:n_values)
     newObservation%dataLength = n_values
+    do status = 1, n_values
+      if (durations(status) > newObservation%max_duration) newObservation%max_duration = durations(status)
+    end do
     newObservation%station = station
     newObservation%ifmmr = ifmmr
 
@@ -261,6 +267,13 @@ contains
 
     newObservation%cell_volume = newObservation%station%cell_area * &
                                             & fu_layer_thickness_m(fu_level(vertical, 1))
+
+    if (present(node_mode)) then
+      if (node_mode .and. station%defined) then
+        newObservation%cell_volume = fu_cell_size(wholeMPIdispersion_grid, station%ix_whole_dispersion, &
+                        & station%iy_whole_dispersion) * fu_layer_thickness_m(fu_level(vertical, 1))
+      end if
+    end if
 
     newObservation%obsData = obsData(1:n_values)
 
@@ -451,7 +464,45 @@ contains
   !
   !**********************************************************************************
 
-  subroutine inject_in_situ(obs, map_c, map_px, map_py, map_pz, now, timestep, iThread, nThreads)
+  ! Weight of the piecewise-linear basis function centred on a model state.
+  ! Integrate the hat over a finite observation interval and divide by its duration.
+  real function fu_in_situ_time_weight(obs_end, duration, now, timestep) result(weight)
+    implicit none
+    type(silja_time), intent(in) :: obs_end, now
+    type(silja_interval), intent(in) :: duration, timestep
+    real(r8k) :: h, u, v, left, right, a, b, integral
+
+    h = abs(fu_sec8(timestep))
+    weight = 0.
+    if (h == 0.) then
+      if (obs_end == now .and. duration == zero_interval) weight = 1.
+      return
+    end if
+
+    u = fu_sec8(obs_end - now) / h
+    v = fu_sec8(duration) / h
+    if (v == 0.) then
+      weight = real(max(0._r8k, 1._r8k - abs(u)))
+      return
+    end if
+
+    left = max(-1._r8k, u - v)
+    right = min(1._r8k, u)
+    if (right <= left) return
+
+    a = min(left, 0._r8k)
+    b = min(right, 0._r8k)
+    integral = (1._r8k + (a + b) * 0.5_r8k) * (b - a)
+    a = max(left, 0._r8k)
+    b = max(right, 0._r8k)
+    integral = integral + (1._r8k - (a + b) * 0.5_r8k) * (b - a)
+    weight = real(integral / v)
+
+  end function fu_in_situ_time_weight
+
+
+  subroutine inject_in_situ(obs, map_c, map_px, map_py, map_pz, now, timestep, iThread, nThreads, &
+                            & node_mode, whole_window, disp_buf_ptr, cloud_metric_flag, metric_time)
 
     ! Inject all obs that happened between now and now+timestep
     ! timestep should be non-positive                              
@@ -461,6 +512,10 @@ contains
     type(silja_time), intent(in) :: now
     type(silja_interval), intent(in) :: timestep
     integer, intent(in) :: iThread, nThreads
+    logical, optional, intent(in) :: node_mode, whole_window
+    type(TField_buffer), optional, intent(in) :: disp_buf_ptr
+    integer, optional, intent(in) :: cloud_metric_flag
+    type(silja_time), optional, intent(in) :: metric_time
 
     integer :: ind_obs, iSeconds, ind_src, ix_obs, iy_obs, ilev_obs, isp_obs
     real ::  obs_val, mdl_val, inject_mass, mass_fract
@@ -470,6 +525,9 @@ contains
     type(silja_interval) :: overlap
     real ::  fObsEnd,fObsDur,fOverStart,fOverEnd, fWeight
     type(silja_time) :: obs_start, step_start !Earliest time of the step (timestep+now)
+    type(silja_time) :: latest_end, scale_time
+    logical :: nodes, aggregate, have_scaling
+    real :: mass2obs, delta2injmass
     character(len=*), parameter :: sub_name = 'inject_in_situ'
 
     if (.not. obs%station%inThisSubdomain) return ! Station from foreign subdomain
@@ -480,6 +538,23 @@ contains
     cmX = obs%station%xLoc_dispGrid     ! injection goes into the centre of mass == location of station
     cmY = obs%station%yLoc_dispGrid
     ilev_obs = obs%station%ind_lev
+
+    nodes = .false.
+    if (present(node_mode)) nodes = node_mode
+    aggregate = .false.
+    if (present(whole_window)) aggregate = whole_window
+    scale_time = now
+    if (present(metric_time)) scale_time = metric_time
+    have_scaling = .false.
+    if (nodes) then
+      ilev_obs = obs%iLevel
+      if (.not. aggregate) then
+        if (.not. (present(disp_buf_ptr) .and. present(cloud_metric_flag))) then
+          call set_error('Node injection requires the dispersion buffer and cloud metric', sub_name)
+          return
+        end if
+      end if
+    end if
 
     if (obs%time_direction == forwards) then
       obs%observationTimestep = obs%datalength
@@ -495,10 +570,19 @@ contains
     !!
     step_start = now + timestep !negative timesep! earliest time to inject
     ! fast-backward through later observations
-    do ind_obs = obs%observationTimestep,1,-1
-      obs_start =  obs%endTimes(ind_obs) - obs%durations(ind_obs)
-      if (obs_start <= now) exit  !observation might affect current time step
-    enddo
+    if (nodes) then
+      ! End times are sorted, but the starts may be unordered for overlapping windows.
+      latest_end = now
+      if (.not. aggregate) latest_end = now - timestep + obs%max_duration
+      do ind_obs = obs%observationTimestep, 1, -1
+        if (obs%endTimes(ind_obs) <= latest_end) exit
+      end do
+    else
+      do ind_obs = obs%observationTimestep,1,-1
+        obs_start = obs%endTimes(ind_obs) - obs%durations(ind_obs)
+        if (obs_start <= now) exit
+      end do
+    end if
 
     if (ind_obs < 1) return ! no more obs
 
@@ -508,7 +592,15 @@ contains
     do ind_obs = obs%observationTimestep,1,-1
 
       fWeight = 0.
-      if ( iSeconds == 0) then  !! instant massmap (e.g. 3Dvar) -> only instant obs. possible
+      if (nodes) then
+        if (obs%endTimes(ind_obs) < step_start) exit
+        if (aggregate) then
+          ! The threshold uses the full residual of each complete observation.
+          if (obs%endTimes(ind_obs) - obs%durations(ind_obs) >= step_start) fWeight = 1.
+        else
+          fWeight = fu_in_situ_time_weight(obs%endTimes(ind_obs), obs%durations(ind_obs), now, timestep)
+        end if
+      else if ( iSeconds == 0) then  !! instant massmap (e.g. 3Dvar) -> only instant obs. possible
         if (obs%endTimes(ind_obs) < step_start) exit  !observation is fully before 
         if (obs%endTimes(ind_obs) ==  now) then
             if (.not. obs%durations(ind_obs) == zero_interval) then
@@ -560,7 +652,11 @@ contains
       endif
 #endif 
 
-      if ( fWeight < 1e-5) cycle
+      if (nodes) then
+        if (fWeight <= 0.) cycle
+      else
+        if (fWeight < 1e-5) cycle
+      end if
 
       
 
@@ -581,7 +677,17 @@ contains
 
       inject_mass = fWeight * (mdl_val - obs_val)  * observation_scaling /obs%variance(ind_obs)
       !! Handles inconsistency between massmap metrics and observed quantity
-      inject_mass = inject_mass  * obs%inject_scaling(ind_obs) 
+      if (nodes .and. .not. aggregate) then
+        if (.not. have_scaling) then
+          call mass_to_obs_scalingAtStation(mass2obs, delta2injmass, obs, map_c, disp_buf_ptr, &
+                       & cloud_metric_flag, int_missing, scale_time, injection_only=.true.)
+          if (error) return
+          have_scaling = .true.
+        end if
+        inject_mass = inject_mass * delta2injmass
+      else
+        inject_mass = inject_mass * obs%inject_scaling(ind_obs)
+      end if
 #ifdef DEBUG_OBS
 obs_start =  obs%endTimes(ind_obs) - obs%durations(ind_obs)
 call msg("")
@@ -616,7 +722,8 @@ call msg('Fraction to inject:', fWeight )
 
   !************************************************************************
 
-  subroutine observe_in_situ(obs, map_c, map_cmX, map_cmY, disp_buf_ptr, cloud_metric_flag, iSpOnes, now, timestep)
+  subroutine observe_in_situ(obs, map_c, map_cmX, map_cmY, disp_buf_ptr, cloud_metric_flag, iSpOnes, now, timestep, &
+                             & node_mode, metric_time)
     !
     ! Scans through the list of time intervals adding the model predictions from mass map.
     ! Assumes that model valuse are picewize linear between timesteps
@@ -634,10 +741,14 @@ call msg('Fraction to inject:', fWeight )
     type(silja_time), intent(in) :: now
     type(silja_interval), intent(in) :: timestep
     type(TField_buffer), intent(in) :: disp_buf_ptr
+    logical, optional, intent(in) :: node_mode
+    type(silja_time), optional, intent(in) :: metric_time
 
     integer :: ind_obs, iSeconds
     real :: val, fObsEnd,fObsDur,fOverStart,fOverEnd,fL,fR, fWeight, mass2obs, delta2injmass
     type(silja_time) :: time_start, time_end !Debug output
+    type(silja_time) :: latest_end, scale_time
+    logical :: nodes
     character(len=*), parameter :: sub_name = 'observe_in_situ'
 
     if (.not. obs%station%inThisSubdomain) return ! Station from foreign subdomain
@@ -654,6 +765,12 @@ call msg('Fraction to inject:', fWeight )
     endif
 
 
+    nodes = .false.
+    if (present(node_mode)) nodes = node_mode
+    scale_time = now
+    if (present(metric_time)) scale_time = metric_time
+    if (nodes) latest_end = now + timestep + obs%max_duration
+
     time_start = now-timestep !Sic! earliest time that can be affected by "now"
     do ind_obs = obs%observationTimestep, obs%datalength
         if (obs%endTimes(ind_obs) >= time_start) exit
@@ -668,7 +785,10 @@ call msg('Fraction to inject:', fWeight )
     val = real_missing
     do ind_obs = obs%observationTimestep, obs%datalength
       fWeight = 0.
-      if ( iSeconds == 0) then  !! instant massmap (e.g. 3Dvar) -> only instant obs. possible
+      if (nodes) then
+        if (obs%endTimes(ind_obs) > latest_end) exit
+        fWeight = fu_in_situ_time_weight(obs%endTimes(ind_obs), obs%durations(ind_obs), now, timestep)
+      else if ( iSeconds == 0) then  !! instant massmap (e.g. 3Dvar) -> only instant obs. possible
         if (obs%endTimes(ind_obs) ==  now) then
             if (.not. obs%durations(ind_obs) == zero_interval) then
               call set_error("Non-instant observation from instant step", sub_name)
@@ -723,7 +843,8 @@ call msg('Fraction to inject:', fWeight )
       if (fWeight > 0) then
         if (val == real_missing) then
              call   mass_to_obs_scalingAtStation(mass2obs, delta2injmass, obs, map_c, disp_buf_ptr, &
-                                   & cloud_metric_flag, iSpOnes, now)
+                                   & cloud_metric_flag, iSpOnes, scale_time)
+           if (error) return
            val = mass2obs * fu_getValueAtStation(obs, map_c, map_cmX, map_cmY, now)
         endif
 !        if (obs%modeldata(ind_obs) /= 0)then
@@ -1089,7 +1210,7 @@ call msg('Mean over concentration', sum(map_c%arM))
   !**********************************************************************************
 
   subroutine mass_to_obs_scalingAtStation(mass2obs, delta2injmass, obs, mapConc, buf, &
-                  & cloud_metric_flag, iSpOnes, now) 
+                  & cloud_metric_flag, iSpOnes, now, injection_only)
     !gets a value corresponding to the  observation from the massmap
 
     implicit none
@@ -1101,22 +1222,29 @@ call msg('Mean over concentration', sum(map_c%arM))
     integer, intent(in) :: cloud_metric_flag, iSpOnes
     type(TField_buffer), intent(in) :: buf !Dispersion buffer
     type(silja_time), intent(in) :: now
+    logical, optional, intent(in) :: injection_only
 
     integer :: ispecies_transp, ispecies_obs, iTmp
     real :: weight_past
 
     real :: air_mass, air_dens, ones_mass
-    logical :: ifNeedDens, ifNeedCellmass 
+    logical :: ifNeedDens, ifNeedCellmass, only_inject
 
     integer :: ind_air_mass, ind_air_dens
     character(len=*), parameter :: sub_name = 'mass_to_obs_scalingAtStation'
 
+    only_inject = .false.
+    if (present(injection_only)) only_inject = injection_only
     ifNeedDens = (obs%ifmmr .eqv. (cloud_metric_flag == cloud_metric_geometry_flag))
-    ifNeedCellmass = (cloud_metric_flag == cloud_metric_cellmass_flag)
+    ifNeedCellmass = (cloud_metric_flag == cloud_metric_cellmass_flag) .and. .not. only_inject
 
     if (ifNeedCellmass .or. ifNeedDens) then
-      !! weight_past is normally for the mid-timestep here we are at the 'moment' 
-      weight_past = (buf%time_future - now) / (buf%time_future - buf%time_past)
+      !! weight_past is normally for the mid-timestep here we are at the 'moment'
+      if (buf%time_future == buf%time_past) then
+        weight_past = 0.
+      else
+        weight_past = (buf%time_future - now) / (buf%time_future - buf%time_past)
+      end if
       iTmp = obs%station%ix_dispersion+(obs%station%iy_dispersion-1)*mapConc%nx !!Dispersion index
     endif
 
@@ -1133,15 +1261,26 @@ call msg('Mean over concentration', sum(map_c%arM))
     endif
 
 
+    ! The adjoint mass map is weighted by the model cell metric; the emission
+    ! gradient divides it by that metric. Apply the conversion to observed units
+    ! here, at the same model node as in the forward observation.
+    select case (cloud_metric_flag)
+    case (cloud_metric_geometry_flag)
+      delta2injmass = 1.
+      if (obs%ifmmr) delta2injmass = 1. / air_dens
+    case (cloud_metric_cellmass_flag, cloud_metric_ones_flag)
+      delta2injmass = 1.
+      if (.not. obs%ifmmr) delta2injmass = air_dens
+    case default
+      call set_error("Strange cloud_metric_flag: "//trim(fu_str(cloud_metric_flag)), sub_name)
+      return
+    end select
+    mass2obs = 0.
+    if (only_inject) return
+
     select case (cloud_metric_flag)
       case (cloud_metric_geometry_flag)
-         if (obs%ifmmr) then
-           mass2obs = 1. / (obs%cell_volume * air_dens)
-           delta2injmass =  1. / air_dens !! vmr in geometrical metric
-         else
-           mass2obs = 1./ obs%cell_volume
-           delta2injmass = 1. !! concentration in gemetrical metric
-         endif
+         mass2obs = delta2injmass / obs%cell_volume
 
        case (cloud_metric_cellmass_flag)
          ind_air_mass = fu_index(buf, disp_cell_airmass_flag)
@@ -1152,23 +1291,11 @@ call msg('Mean over concentration', sum(map_c%arM))
          air_mass = buf%p4d(ind_air_mass)%past%p2d(obs%iLevel)%ptr(iTmp) * weight_past + &
                   & buf%p4d(ind_air_mass)%future%p2d(obs%iLevel)%ptr(iTmp) * (1. - weight_past)
 
-         if (obs%ifmmr) then
-           mass2obs = 1. / air_mass
-           delta2injmass = 1.
-         else
-           mass2obs = air_dens / air_mass !! Same inverse cell volume, but without geometry.
-           delta2injmass =  air_dens
-         endif
+         mass2obs = delta2injmass / air_mass
 
        case(cloud_metric_ones_flag)
          ones_mass =  mapconc%arm(iSpOnes, 1, obs%iLevel, obs%station%ix_dispersion, obs%station%iy_dispersion)
-         if (obs%ifmmr) then
-           mass2obs = 1. / ones_mass  !! As above, but ones_mass instead of air_mass
-           delta2injmass = 1.
-         else
-           mass2obs = air_dens / ones_mass   
-           delta2injmass =  air_dens
-         endif
+         mass2obs = delta2injmass / ones_mass
 
       case default
         call set_error("Strange cloud_metric_flag: "//trim(fu_str(cloud_metric_flag)), sub_name)

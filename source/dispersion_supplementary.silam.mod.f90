@@ -102,8 +102,10 @@ contains
          & first_output_step
     type(silja_shopping_list), pointer :: pShpLst, pOutput_dyn_shopping_list, pOutput_stat_shopping_list
     type(Tmass_map), pointer :: pOptDepth, pTranspMass, pTranspXm,  pTranspYm,  pTranspZm
-    type(silja_time) :: reftime
+    type(silja_time) :: reftime, observation_end
     type(silja_interval) :: periodTmp
+    logical :: station_nodes, observe_step
+    logical, allocatable :: threshold_grid_valid(:,:), threshold_column_valid(:,:,:)
     type(silam_species), dimension(:), pointer :: pSpecies
     integer, save :: call_counter = 0
     logical, save :: have_done_output = .false.
@@ -151,6 +153,9 @@ contains
     fInjectedMassTotal(:) = 0.0
 
     num_steps = nint(fu_sec8(simrules%periodToCompute) / fu_sec8(simrules%timestep))
+    station_nodes = obs_ptrs%in_situ_node_mode .and. sum(obs_ptrs%nInSituObsID) > 0
+    observation_end = simrules%startTime + simrules%periodToCompute
+    if (obs_ptrs%in_situ_node_mode) observation_end = simrules%darules%da_begin + simrules%darules%assim_window
 
     !
     ! Write new progress file
@@ -328,10 +333,13 @@ contains
               !
               ! Adjoint from mdl-meas discrepancy
               !
-              call injectAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, &            ! Inject all observations at once
+              if (station_nodes .and. defined(pTranspMass)) then
+                threshold_grid_valid = pTranspMass%ifGridValid
+                threshold_column_valid = pTranspMass%ifColumnValid
+              end if
+              call injectAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, &
                            & simRules%chemicalRules, simRules%dynamicsRules, &
-                           ! the whole assimilation window, negative period length
-                           & simrules%periodToCompute, now)  
+                           & simrules%periodToCompute, now, node_mode=station_nodes, whole_window=.true.)
               call reset_all(obs_ptrs, .false.)  ! reset the counters but not nullify model data
               CALL SYSTEM_CLOCK(time_counters(8))  !! Count time
               call collect_total_masses(cloud, fInjectedMassTotal)
@@ -348,6 +356,16 @@ contains
                 call msg('Total discrepances over the whole assimilation window.')
                 call report_total_masses(cloud, step_count)
 !              endif
+              ! This temporary injection only measures the total discrepancy.
+              ! The real adjoint starts from the empty cloud (preserving ones).
+              if (station_nodes) then
+                call reset_cloud_data_structures(cloud, ifOnesToo=.false.)
+                if (allocated(threshold_grid_valid)) then
+                  pTranspMass%ifGridValid = threshold_grid_valid
+                  pTranspMass%ifColumnValid = threshold_column_valid
+                  deallocate(threshold_grid_valid, threshold_column_valid)
+                end if
+              end if
             endif  ! adjoint inject observation discrepancy
             reftime = now
             periodTmp = simrules%periodToCompute
@@ -486,6 +504,14 @@ contains
 
 
       if(simRules%ifRunDispersion)then
+        ! The initial state has its own observation weight, before any emission.
+        ! All later nodes are observed after the corresponding forward update.
+        if (station_nodes .and. .not. simrules%if_invert_substeps .and. step_count == 1) then
+          call observeAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, simRules%chemicalRules, &
+                        & simRules%dynamicsRules, simRules%timestep, now, station_node=now, only_in_situ=.true., &
+                        & station_metric_time=now+fu_meteo_time_shift(wdr))
+          if (error) exit loop_over_time
+        end if
         !-----------------------------------------------------------------------
         !
         ! Before making the dump output and starting dispersion computations,
@@ -625,7 +651,8 @@ contains
           command_string = 'da_observations'
           call start_count(chCounterNm = command_string)
           call injectAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr,&
-                       & simRules%chemicalRules, simRules%dynamicsRules, simRules%timestep, now)
+                       & simRules%chemicalRules, simRules%dynamicsRules, simRules%timestep, now, &
+                       & node_mode=station_nodes, metric_time=now+fu_meteo_time_shift(wdr))
           if (debug_level > 0) then
             call report_total_masses(cloud, step_count)
           end if
@@ -741,7 +768,9 @@ contains
           endif
 
         if(error) exit loop_over_time
-        if (obs_ptrs%hasObservations .and. .not. simrules%if_invert_substeps) then
+        observe_step = obs_ptrs%hasObservations .and. .not. simrules%if_invert_substeps
+        if (obs_ptrs%in_situ_node_mode) observe_step = observe_step .and. now < observation_end
+        if (observe_step) then
           command_string = 'da_observations'
           call start_count(chCounterNm = command_string)
           !
@@ -751,9 +780,15 @@ contains
           ! removed asap.
           !
         CALL SYSTEM_CLOCK(time_counters(33))  !! Count time
-          call observeAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, simRules%chemicalRules, &
-                        & simRules%dynamicsRules, &
-                        & simRules%timestep, now, fu_eruption_height(perturbations))
+          if (station_nodes) then
+            call observeAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, simRules%chemicalRules, &
+                        & simRules%dynamicsRules, simRules%timestep, now, fu_eruption_height(perturbations), &
+                        & station_node=now+simRules%timestep, &
+                        & station_metric_time=now+simRules%timestep+fu_meteo_time_shift(wdr))
+          else
+            call observeAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, simRules%chemicalRules, &
+                        & simRules%dynamicsRules, simRules%timestep, now, fu_eruption_height(perturbations))
+          end if
 
         CALL SYSTEM_CLOCK(time_counters(34))  !! Count time
           !call observeAll(obs_ptrs, cloud, meteo_ptr, &
@@ -785,6 +820,15 @@ contains
           call stop_count(chCounterNm = command_string)
           call report_emission_mass()
 
+          ! The leftmost node contributes only to the initial-state gradient;
+          ! do not include it in the preceding reverse emission calculation.
+          if (station_nodes .and. step_count == num_steps) then
+            call injectAll(obs_ptrs, cloud, meteo_ptr, disp_buf_ptr, simRules%chemicalRules, &
+                         & simRules%dynamicsRules, simRules%timestep, now+simRules%timestep, &
+                         & node_mode=.true., only_in_situ=.true., &
+                         & metric_time=now+simRules%timestep+fu_meteo_time_shift(wdr))
+            if (error) exit loop_over_time
+          end if
         end if
         CALL SYSTEM_CLOCK(time_counters(36))  !! Count time
         call set_cloud_valid_time(cloud,  now + simRules%timestep ) !! Dispersion done 

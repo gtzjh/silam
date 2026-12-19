@@ -223,18 +223,11 @@ contains
       
     if (fu_fails(traj%allocated, 'TLA trajectory not allocated', sub_name)) return
 
-    if (ind_step < traj%in_mem_first .and. ind_step == 1) then
+    if (ind_step < traj%in_mem_first .and. ind_step == 1 .and. .not. traj%store_forward) then
       ! restarted forward run -> no disk oper but set limits to the first chunk
       in_mem_first = 1
       in_mem_last = min(traj%num_steps_mem, traj%num_steps_total)
-      if (traj%store_forward) then
-        call set_error("Reset of store_forward trajectories not implemented", sub_name)
-        !! This would work only if assimilation window equals
-        !! assimilation interval, and would need complete reset of trajectory (incl files)
-        !! a check needed above then, and reset here
-      else
-        call msg("prepare_tla_step start")
-      endif
+      call msg("prepare_tla_step start")
       call reset_tla_traj(traj, in_mem_first, in_mem_last)
 
     else if (traj%in_mem_last < ind_step) then !! Going forward
@@ -254,14 +247,17 @@ contains
       endif
     else if (ind_step < traj%in_mem_first) then
       call msg("ind_step, traj%in_mem_first, traj%in_mem_last", (/ind_step, traj%in_mem_first, traj%in_mem_last/))
-      if (fu_fails(ind_step == traj%in_mem_first-1, 'Bad ind_step adj', 'handle_storage')) return
-      if (traj%store_forward) then !!Store prev to disk, normally not needed
+      if (traj%store_forward) then
+        ! The first forward trajectory can extend beyond the assimilation window.
+        ! Save the current chunk before reading the chunk containing the requested step.
         call traj_to_disk(traj)
         if (error) return
+      else
+        if (fu_fails(ind_step == traj%in_mem_first-1, 'Bad ind_step adj', 'handle_storage')) return
       endif
-      ! adjoint run -> load next from disk
-      in_mem_last = ind_step
-      in_mem_first = max(in_mem_last - traj%num_steps_mem+1, 1)
+      ! Chunks are aligned to the first step, including a possibly shorter last chunk.
+      in_mem_first = ((ind_step-1) / traj%num_steps_mem) * traj%num_steps_mem + 1
+      in_mem_last = min(in_mem_first + traj%num_steps_mem-1, traj%num_steps_total)
       call traj_from_disk(traj, in_mem_first, in_mem_last, .FALSE.) !!Must be present
       if (error) return
     end if
@@ -343,7 +339,7 @@ contains
 
       character(len=fnlen) :: strtmp
        
-      write(strtmp, fmt='("TL", A, "_", I4.4, "_", I4.4)') trim(proc_ID_string), in_mem_first, in_mem_last
+      write(strtmp, fmt='("TL", A, "_", I0.4, "_", I0.4)') trim(proc_ID_string), in_mem_first, in_mem_last
       name = trim(dirname)//dir_slash//trim(strtmp)
       
     end function get_filename

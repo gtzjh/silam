@@ -83,7 +83,8 @@ module observation_server
      integer, dimension(2) :: nInSituObsID = 0, nVerticalObsID = 0, nDoseRateObsID = 0, &
                             & nEruptionObsID = 0
      integer, dimension(2) :: obs_size = (/0,0/)
-     logical :: hasObservations = .false. 
+     logical :: hasObservations = .false.
+     logical :: in_situ_node_mode = .false.
   end type ObservationPointers
   public observationPointers
 
@@ -218,7 +219,8 @@ contains
                              & vert_obs_array, n_vert_obs, &
                              & eruption_obs_array, n_eruption, &
                              & dose_rate_addition_array, n_dose_rate, &
-                             & transport_species, optical_species, n_transp_species, n_opt_species)
+                             & transport_species, optical_species, n_transp_species, n_opt_species, &
+                             & complete_in_situ_windows)
     !  
     ! Reads the given obs_files, each is an individual data file from the control file
     ! Note that here we do not distinguish between assimilation data and validation data
@@ -234,6 +236,7 @@ contains
     type(silam_species), dimension(:), intent(in) :: transport_species
     type(silam_species), dimension(:), intent(in) :: optical_species
     integer, intent(in) :: n_transp_species, n_opt_species
+    logical, optional, intent(in) :: complete_in_situ_windows
     ! out
     integer, dimension(2), intent(out) :: n_in_situ, n_vert_obs, n_dose_rate, n_eruption
     type(inSituObservation), dimension(:), pointer :: in_situ_array
@@ -252,7 +255,7 @@ contains
     type(silam_species), dimension(:), pointer :: p_opt_species, p_obs_species
     type(grads_template) :: obs_templ
     integer :: obs_index, iObsPurpose, iFileStart, iFileEnd
-    logical :: ifGroundToo, force_instant, ifAssim
+    logical :: ifGroundToo, force_instant, ifAssim, complete_windows
     type(silja_time) :: time_in_filename
     !!FIXME some smarter allocation needed here
     integer, parameter :: max_n_obs_per_time_window = 24
@@ -264,6 +267,8 @@ contains
     call start_count(sub_name)
 
     force_instant = (nint(fu_sec(obs_period)) == 0)
+    complete_windows = .false.
+    if (present(complete_in_situ_windows)) complete_windows = complete_in_situ_windows
 
     n_in_situ = 0
     n_vert_obs = 0
@@ -645,6 +650,17 @@ contains
             flush_values = .true.
             store_value = .false.
           end if
+          if (complete_windows) then
+            if (duration < zero_interval) then
+              call set_error('Negative in-situ observation duration', sub_name)
+              return
+            end if
+            ! A partially covered interval has no model mean over its full duration.
+            if (store_value .and. time - duration < obs_start) then
+              call msg('Skipping incomplete in-situ observation: ' // trim(id) // ' ' // fu_str(time))
+              store_value = .false.
+            end if
+          end if
 
           if (defined(prev_time)) then
             if (prev_id == id .and. prev_time >= time) then
@@ -705,7 +721,7 @@ contains
                                                          & n_cockt_species, &
                                                          & station_list(istation), &
                                                          & dispersion_vertical, &
-                                                         & cockt_name)
+                                                         & cockt_name, node_mode=complete_windows)
           end if ! not found
           itime = 0
         end if ! have new series
@@ -1046,7 +1062,8 @@ contains
   ! saved, and in adjoint run, inject all will inject the difference between the model and 
   ! the observation.
 
-  subroutine observeAll(pointers, cloud, metBuf, disp_buf_ptr, chemRules, dynRules, timestep, now, eruption_height)
+  subroutine observeAll(pointers, cloud, metBuf, disp_buf_ptr, chemRules, dynRules, timestep, now, eruption_height, &
+                        & station_node, only_in_situ, station_metric_time)
     implicit none
     type(observationPointers), intent(inout) :: pointers
     type(silja_time), intent(in) :: now
@@ -1057,7 +1074,11 @@ contains
     type(TField_buffer), intent(in) :: metBuf
     type(TField_buffer), intent(in) :: disp_buf_ptr
     real, optional :: eruption_height
-    ! local 
+    type(silja_time), optional, intent(in) :: station_node, station_metric_time
+    logical, optional, intent(in) :: only_in_situ
+    ! local
+    type(silja_time) :: station_time, scale_time
+    logical :: nodes, stations_only
 
     type(THorizInterpStruct), pointer :: p_met_disp_interp_horiz
     logical :: if_met_disp_interp_horiz
@@ -1077,7 +1098,15 @@ contains
     ! To observe from trapezoid with mass centre as a proxy for within-cell interpolation, use toMassCentreLinear
     ! 
     character(len=*), parameter :: sub_name = 'observeAll'
-    
+
+    nodes = present(station_node)
+    stations_only = .false.
+    if (present(only_in_situ)) stations_only = only_in_situ
+    station_time = now
+    if (nodes) station_time = station_node
+    scale_time = station_time
+    if (present(station_metric_time)) scale_time = station_metric_time
+
     p_met_disp_interp_horiz => fu_interpCoefMeteo2DispHoriz(cloud)
     p_met_disp_interp_vert => fu_interpCoefMeteo2DispVert(cloud)
     if_met_disp_interp_horiz = fu_ifMeteo2DispHorizInterp(cloud)
@@ -1091,7 +1120,7 @@ contains
     chemRunSetup => fu_ChemRunSetup(chemRules)
     opticalRules => fu_optical_rules(chemRules)
 
-    if (sum(pointers%nVerticalObsID) > 0) then
+    if (.not. stations_only .and. sum(pointers%nVerticalObsID) > 0) then
       ind_rh = fu_index(metbuf, relative_humidity_flag)
       if (fu_fails(ind_rh > 0, 'No relative humidity', sub_name)) return
       p_rel_hum => metbuf%p4d(ind_rh)
@@ -1150,15 +1179,18 @@ contains
     !$OMP &  shared(pointers,  mapConc, map_px, map_py, mapWetdep, mapDrydep, now, timestep, p_rel_hum, p_tempr, &
     !$OMP &  p_press, p_hgt, p_surf_press, p_met_disp_interp_horiz, dynRules, iSpOnes, &
     !$OMP if_met_disp_interp_horiz, p_met_disp_interp_vert, chem_run_setup, &
-    !$OMP &  if_met_disp_interp_vert, metbuf, disp_buf_ptr, chemrules, cloud, eruption_height)
+    !$OMP &  if_met_disp_interp_vert, metbuf, disp_buf_ptr, chemrules, cloud, eruption_height, &
+    !$OMP &  station_time, scale_time, nodes, stations_only)
 !    call msg("observe_in_situ called nthreads", omp_get_num_threads(), omp_get_thread_num())
     !$OMP DO
     do i = 1, pointers%nInSituObsID(1) + pointers%nInSituObsID(2)
       call observe_in_situ(pointers%observationsInSitu(i), mapConc, map_px, map_py, disp_buf_ptr, &
-                         & dynRules%cloud_metric, iSpOnes,  now, timestep)
+                         & dynRules%cloud_metric, iSpOnes, station_time, timestep, &
+                         & node_mode=nodes, metric_time=scale_time)
     end do
     !$OMP END DO
     
+    if (.not. stations_only) then
     !$OMP DO
     do i = 1, pointers%nDoseRateObsID(1) + pointers%nDoseRateObsID(2)
        call observe_dose_rate(pointers%DoseRateAddition(i), pointers%observationsDoseRate(i), &
@@ -1195,6 +1227,7 @@ contains
         !$omp End Do
       endif
     end if
+    end if ! stations_only
     !$omp End Parallel
     
   end subroutine observeAll
@@ -1203,7 +1236,7 @@ contains
   !**************************************************************************************
   
   subroutine injectAll(pointers, cloud, metBuf, dispBuf, chemRules, dynRules, &
-                     & timestep, now, injectMap)
+                     & timestep, now, injectMap, node_mode, whole_window, only_in_situ, metric_time)
     use advection_eulerian, only: fu_if_bulk_eulerian_advection
     implicit none
     type(observationPointers), intent(inout) :: pointers
@@ -1219,6 +1252,10 @@ contains
     ! assimilation). Moments are not dealt with: currently the observations don't touch
     ! them. If this is changed, need to add the moment maps!
     type(Tmass_map), pointer, optional :: injectMap
+    logical, optional, intent(in) :: node_mode, whole_window, only_in_situ
+    type(silja_time), optional, intent(in) :: metric_time
+    logical :: nodes, aggregate, stations_only
+    type(silja_time) :: scale_time
 
     !local
     type(THorizInterpStruct), pointer :: p_met_disp_interp_horiz
@@ -1238,6 +1275,15 @@ contains
     ! 
     character(len=*), parameter :: sub_name = 'injectAll'
 
+    nodes = .false.
+    if (present(node_mode)) nodes = node_mode
+    aggregate = .false.
+    if (present(whole_window)) aggregate = whole_window
+    stations_only = .false.
+    if (present(only_in_situ)) stations_only = only_in_situ
+    scale_time = now
+    if (present(metric_time)) scale_time = metric_time
+
     p_met_disp_interp_horiz => fu_interpCoefMeteo2DispHoriz(cloud)
     p_met_disp_interp_vert => fu_interpCoefMeteo2DispVert(cloud)
     if_met_disp_interp_horiz = fu_ifMeteo2DispHorizInterp(cloud)
@@ -1255,7 +1301,7 @@ contains
     mapMomX => fu_advection_moment_X_MM_ptr(cloud)
     mapMomY => fu_advection_moment_Y_MM_ptr(cloud)
     mapMomZ => fu_advection_moment_Z_MM_ptr(cloud)
-    if (sum(pointers%nVerticalObsID) > 0) then
+    if (.not. stations_only .and. sum(pointers%nVerticalObsID) > 0) then
       ind_rh = fu_index(metbuf, relative_humidity_flag)
       if (fu_fails(ind_rh /= int_missing, 'No relative humidity', sub_name)) return
       ind_tempr = fu_index(metbuf, temperature_flag)
@@ -1290,17 +1336,20 @@ contains
     ithread = 0
     
     !$OMP PARALLEL default (none) private(ithread,nthreads,i) &
-    !$OMP shared(pointers, mapConc, mapMomX, mapMomY, mapMomZ,now, timestep)
+    !$OMP shared(pointers, mapConc, mapMomX, mapMomY, mapMomZ, now, timestep, &
+    !$OMP & nodes, aggregate, dispBuf, dynRules, scale_time)
     !$ ithread  = omp_get_thread_num()
     !$ nthreads = omp_get_num_threads()
     
     !! THIS IS NOT OMP DO!!!!!
     do i = 1, pointers%nInSituObsID(1)
       call inject_in_situ(pointers%observationsInSitu(i), mapConc, mapMomX, mapMomY, mapMomZ, &
-                & now, timestep, ithread, nthreads)
+                & now, timestep, ithread, nthreads, node_mode=nodes, whole_window=aggregate, &
+                & disp_buf_ptr=dispBuf, cloud_metric_flag=dynRules%cloud_metric, metric_time=scale_time)
     end do
-    !$OMP END PARALLEL 
-    
+    !$OMP END PARALLEL
+    if (stations_only) return
+
     do i = 1, pointers%nDoseRateObsID(1)
        call inject_dose_rate(pointers%DoseRateAddition(i), pointers%observationsDoseRate(i), &
                            & mapConc, mapMomX, mapMomY, mapMomZ, mapWetdep, mapDrydep, now, timestep)
@@ -1330,7 +1379,7 @@ contains
 
   subroutine set_observations(station_path, obs_start, obs_period, obs_files, &
                             & nObsFiles_assim, nObsFiles_eval, &
-                            & transport_species, optical_species, observations)
+                            & transport_species, optical_species, observations, complete_in_situ_windows)
     !
     !Gets needed observations from files ans stores them to "observations"
     implicit none
@@ -1342,6 +1391,7 @@ contains
     type(silam_species), dimension(:), intent(in) :: transport_species
     type(silam_species), dimension(:), pointer :: optical_species
     type(observationPointers), intent(out) :: observations
+    logical, optional, intent(in) :: complete_in_situ_windows
     
     !character(len=worksize) :: nl_content
     integer :: uFile, status, ii, n_obs_items, n_observations, n_stations
@@ -1357,6 +1407,8 @@ contains
       n_opt_species = 0
     end if
     
+    if (present(complete_in_situ_windows)) observations%in_situ_node_mode = complete_in_situ_windows
+
     call msg('Reading station descriptions')
     !
     ! Get the in-situ stations from the station_list
@@ -1396,7 +1448,8 @@ contains
                            & observations%observationsVertical, observations%nVerticalObsID, &
                            & observations%observationsEruption, observations%nEruptionObsID, &
                            & observations%DoseRateAddition, observations%nDoseRateObsID, &
-                           & transport_species, optical_species, n_transp_species, n_opt_species)
+                           & transport_species, optical_species, n_transp_species, n_opt_species, &
+                           & complete_in_situ_windows=observations%in_situ_node_mode)
       if (error) return
       call msg('N. of in situ observation IDs loaded   (assi,vali):', observations%nInSituObsID)
       call msg('N. of column observation IDs loaded    (assi,vali):', observations%nVerticalObsID)
@@ -1830,6 +1883,7 @@ contains
     
     pointers%obs_size = 0
     pointers%hasObservations = .false.
+    pointers%in_situ_node_mode = .false.
          
   end subroutine destroy_observations
 

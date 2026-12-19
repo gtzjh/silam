@@ -922,7 +922,8 @@ contains
       real, dimension(:), pointer :: work, mass_src, mass_cloud, mass_cum
       type(silam_species), dimension(:), pointer :: pSpecies
       character(len=fnlen) :: timestr, timestr_cum
-      logical :: ifOk
+      logical :: ifOk, report_scaled_mass
+      real(r8k) :: map_moles(max_species)
 
       iTmp = fu_nbr_of_species_emission(cloud)
       work => fu_work_array(iTmp*6)
@@ -937,13 +938,28 @@ contains
       timestr = fu_str(now + simRules%timestep * 0.5) !! mid-step to be the same for back and forth
       timestr_cum = fu_str(now + simRules%timestep)   !! Cumulative emission by this time
 
-      if (smpi_global_tasks > 1) then 
+      ! Source totals are counted before applying the emission control. For the
+      ! 4D-Var forecast and its spin-up, also report the mass actually injected
+      ! from the emission map, after the emission processor.
+      report_scaled_mass = simrules%if_make_output .and. fu_interval_positive(simrules%timestep) .and. &
+                        & any(simrules%darules%method == (/flag_4dvar, flag_4dvar_seq/)) .and. &
+                        & (fu_have_emission_xy(simrules%darules%controlVariable) .or. &
+                        &  fu_have_emission_zt(simrules%darules%controlVariable))
+      mass_cloud = 0.
+      if (report_scaled_mass .or. debug_level > 0) then
+        call get_cloud_inventory(cloud, .true., species_emission, pSpecies, iTmp, map_moles)
+        if (error) then
+          call free_work_array(work)
+          return
+        end if
+        mass_cloud(1:iTmp) = map_moles(1:iTmp)
+      end if
+
+      if (smpi_global_tasks > 1) then
         call emis_mass_report('Total subdomain injected emission mass as counted from sources', &
                     & fu_species_emission(cloud), mass_src, '__src_my '//trim(timestr))
 
         if (debug_level > 0) then
-          call get_cloud_inventory(cloud, .true., species_emission, pSpecies, iTmp, fInjectedMass)
-          mass_cloud(1:iTmp) = fInjectedMass(1:iTmp)
           call emis_mass_report('Total subdomain injected emission mass as counted from map', &
                    &  pSpecies, mass_cloud, '__mp_my '//trim(timestr) )
 
@@ -966,9 +982,13 @@ contains
         call emis_mass_report('Total injected emission mass as counted from sources', &
                       & fu_species_emission(cloud), mass_src, '__src '//trim(timestr))
 
+        if (report_scaled_mass) then
+          do jTmp = 1, iTmp
+            call msg(trim(fu_str(pSpecies(jTmp)))//'__scaled_src '//trim(timestr), mass_cloud(jTmp))
+          end do
+        end if
+
         if (debug_level > 0) then
-          call get_cloud_inventory(cloud, .true., species_emission, pSpecies, iTmp, fInjectedMass)
-          mass_cloud(1:iTmp) = fInjectedMass(1:iTmp)
           call emis_mass_report('Total emission mass as counted from map', &
                      &  pSpecies, mass_cloud, '__mp '//trim(timestr) )
 

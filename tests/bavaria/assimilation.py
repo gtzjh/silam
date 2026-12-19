@@ -44,6 +44,10 @@ YEAR = 2020
 SPECIES = "POLLEN_BIRCH"
 NX, NY = 120, 80
 DX, DY = 0.05, 0.05
+EARTH_RADIUS = 6_378_000
+G5_MASS_RTOL = 0.01
+G5_MASS_ATOL = 1.0
+TLA_SENTINEL = 42.0
 lon = 8.525 + DX * np.arange(NX)
 lat = 47.025 + DY * np.arange(NY)
 UTC = timezone.utc
@@ -1697,6 +1701,166 @@ if acceptance == "A11":
                     f"{role}: incorrect target-cell emission scaling"
                 )
             run_evidence["flux_difference_max"] = max(differences, default=0.0)
+            if role in covariance_roles:
+                # Source reports are at midstep; flux outputs use the
+                # right interval endpoint. The unscaled cached source
+                # total contains the 42 sentinel, absent from the map.
+                # Retain original and corrected log values.
+                replay_marker = "Will do final forecast"
+                if log.count(replay_marker) != 1:
+                    message = f"A11 {role}: missing unique replay marker"
+                    raise AssertionError(message)
+                final_log = log.split(replay_marker)[1]
+                step_mass: dict[str, dict[datetime, float]] = {}
+                for mass_tag in ("__src", "__scaled_src"):
+                    pattern = re.compile(
+                        rf"{SPECIES}\S*{mass_tag} "
+                        rf"(\d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}):"
+                        rf"(\d+\.\d+)\s+({NUMBER})"
+                    )
+                    mass_by_step: dict[datetime, float] = {}
+                    for day_minute, seconds, grains in pattern.findall(
+                        final_log
+                    ):
+                        endpoint = (
+                            datetime.fromisoformat(day_minute).replace(
+                                tzinfo=UTC
+                            )
+                            + timedelta(seconds=float(seconds))
+                            + STEP / 2
+                        )
+                        if endpoint in mass_by_step:
+                            message = (
+                                f"A11 {role}: duplicate {mass_tag} {endpoint}"
+                            )
+                            raise AssertionError(message)
+                        mass_by_step[endpoint] = float(grains)
+                    step_mass[mass_tag] = mass_by_step
+                replay_times = {
+                    stamp for stamp in quarter_hour_flux if stamp > spinup_end
+                }
+                if any(
+                    set(values) != replay_times
+                    for values in step_mass.values()
+                ):
+                    message = (
+                        f"A11 {role}: incomplete source or scaled mass log"
+                    )
+                    raise AssertionError(message)
+                ordered_times = sorted(replay_times)
+                cell_area = (
+                    2
+                    * EARTH_RADIUS
+                    * np.sin(np.deg2rad(DX) / 2)
+                    * np.cos(np.deg2rad(lat[iy]))
+                    * EARTH_RADIUS
+                    * np.deg2rad(DY)
+                )
+                timestep_area = cell_area * STEP.total_seconds()
+                raw_log = np.array(
+                    [step_mass["__src"][stamp] for stamp in ordered_times]
+                )
+                scaled_log = np.array(
+                    [
+                        step_mass["__scaled_src"][stamp]
+                        for stamp in ordered_times
+                    ]
+                )
+                raw_reference = np.array(
+                    [
+                        baseline_flux[stamp] * timestep_area
+                        for stamp in ordered_times
+                    ]
+                )
+                actual_output_mass = np.array(
+                    [
+                        quarter_hour_flux[stamp] * timestep_area
+                        for stamp in ordered_times
+                    ]
+                )
+                raw_corrected = raw_log - TLA_SENTINEL
+                raw_times_scale = raw_corrected * scale
+                mass_comparisons = (
+                    (
+                        "unscaled log vs independent reference",
+                        raw_corrected,
+                        raw_reference,
+                    ),
+                    (
+                        "scaled log vs selected control",
+                        scaled_log,
+                        raw_times_scale,
+                    ),
+                    (
+                        "scaled log vs actual NetCDF flux",
+                        scaled_log,
+                        actual_output_mass,
+                    ),
+                )
+                diagnostics = {}
+                for label, mass_actual, mass_expected in mass_comparisons:
+                    delta = np.abs(mass_actual - mass_expected)
+                    mass_tolerance = np.maximum(
+                        G5_MASS_ATOL, G5_MASS_RTOL * np.abs(mass_expected)
+                    )
+                    diagnostics[label] = {
+                        "max_step_error": float(np.max(delta)),
+                        "total_error": abs(
+                            float((mass_actual - mass_expected).sum())
+                        ),
+                    }
+                    total_tolerance = max(
+                        G5_MASS_ATOL,
+                        G5_MASS_RTOL * abs(float(mass_expected.sum())),
+                    )
+                    if (
+                        not np.isfinite(mass_actual).all()
+                        or np.any(delta > mass_tolerance)
+                        or diagnostics[label]["total_error"] > total_tolerance
+                    ):
+                        failures.append(
+                            f"{role}: {label} outside G5 tolerance"
+                        )
+                if np.isclose(scale, 1, rtol=0, atol=REPLAY_ATOL):
+                    failures.append(f"{role}: no nonunit replay scale tested")
+                run_evidence["post_scale_mass"] = {
+                    "scale": scale,
+                    "cell_area_m2": float(cell_area),
+                    "steps": len(ordered_times),
+                    "unscaled_log_sentinel": TLA_SENTINEL,
+                    "unscaled_reference_total": float(raw_reference.sum()),
+                    "unscaled_log_total_corrected": float(raw_corrected.sum()),
+                    "scaled_log_total": float(scaled_log.sum()),
+                    "actual_flux_total": float(actual_output_mass.sum()),
+                    "max_error_by_comparison": diagnostics,
+                    "tolerance": [G5_MASS_ATOL, G5_MASS_RTOL],
+                }
+                (case / "source-mass-comparison.json").write_text(
+                    json.dumps(
+                        [
+                            {
+                                "interval_end_utc": stamp.isoformat(),
+                                "raw_log": float(raw),
+                                "scaled_log": float(post),
+                                "unscaled_reference": float(ref),
+                                "expected_scaled": float(scaled),
+                                "output_mass": float(output),
+                            }
+                            for stamp, raw, post, ref, scaled, output in zip(
+                                ordered_times,
+                                raw_log,
+                                scaled_log,
+                                raw_reference,
+                                raw_times_scale,
+                                actual_output_mass,
+                                strict=True,
+                            )
+                        ],
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             if role in tail_roles:
                 tail_times = [
                     stamp
@@ -1772,7 +1936,6 @@ if acceptance == "A11":
             "correlated: wrong centre variance from gradient response"
         )
     kernel = []
-    EARTH_RADIUS = 6_378_000
     dx_m = (
         2
         * EARTH_RADIUS

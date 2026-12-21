@@ -1566,6 +1566,8 @@ contains
     integer, dimension(1) :: izs
 
     integer :: contr_size, worksize_optimizer, unitPrint
+    integer :: gradient_trace_unit, gradient_trace_status, gradient_trace_close_status, iGradient
+    character(len=fnlen+32) :: gradient_trace_path
     integer, parameter :: num_corrects = 15, print_opt = 40
     real(optimizer_precision), dimension(:), allocatable :: control_dp, gradient_dp, optimizer_work, &
          & lower_bounds, upper_bounds
@@ -1715,6 +1717,41 @@ contains
           !!! Prepare for next iteration
           cost_dp = cost(iterCost)
           gradient_dp = gradient_values / xscale 
+          if (model%rules%darules%exact_v5_trace .and. smpi_adv_rank == 0) then
+            ! The standard gradient GrADS output uses to_physical and adds
+            ! the background multiplier. Preserve the actual optimizer's
+            ! small unshifted gradient and scaled vector for numerical tests.
+            if (size(gradient_values) /= contr_size .or. size(gradient_dp) /= contr_size .or. &
+                & model%rules%darules%outputdir == char_missing .or. xscale <= 0. .or. &
+                & .not. finite_real(xscale) .or. .not. all(finite_real(gradient_values)) .or. &
+                & .not. all(finite_real8(real(gradient_dp,r8k)))) then
+              call set_error('Invalid exact V5 optimizer gradient trace configuration', sub_name)
+              return
+            endif
+            gradient_trace_path = trim(fu_next_iter_file(model%rules%darules%outputdir, 'gradient_da_', &
+                  & model%rules%darules%da_begin, iterCost)) // '.control-gradient.txt'
+            open(newunit=gradient_trace_unit, file=trim(gradient_trace_path), status='new', &
+                 & action='write', iostat=gradient_trace_status)
+            if (gradient_trace_status /= 0) then
+              call set_error('Cannot open exact V5 optimizer gradient trace: '//trim(gradient_trace_path), sub_name)
+              return
+            endif
+            write(gradient_trace_unit,'(A,I0,A,ES24.16E3)',iostat=gradient_trace_status) &
+                 & '# exact_v5_control_gradient count=', contr_size, ' xscale=', real(xscale,r8k)
+            if (gradient_trace_status == 0) then
+              do iGradient = 1, contr_size
+                write(gradient_trace_unit,'(I0,1X,ES24.16E3,1X,ES24.16E3)',iostat=gradient_trace_status) &
+                     & iGradient, real(gradient_values(iGradient),r8k), real(gradient_dp(iGradient),r8k)
+                if (gradient_trace_status /= 0) exit
+              enddo
+            endif
+            close(gradient_trace_unit,iostat=gradient_trace_close_status)
+            if (gradient_trace_status /= 0 .or. gradient_trace_close_status /= 0) then
+              call set_error('Cannot write complete exact V5 optimizer gradient trace: '// &
+                     & trim(gradient_trace_path), sub_name)
+              return
+            endif
+          endif
           eval_count = eval_count + 1
         
 !        else !!! New X

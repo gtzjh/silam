@@ -34,6 +34,7 @@ MODULE supermarket_of_fields
   ! The public functions and subroutines available in this module:
   PUBLIC initialize_mini_market
   PUBLIC set_supermarket_empty ! frees all memory
+  public reset_multitime_market ! discard dynamic fields, retain allocated stacks and static data
   public nullify_minimarket    ! forces all pointers to null, no checking.
   public set_time_direction_sm
   public fu_get_time_direction_sm
@@ -562,6 +563,43 @@ CONTAINS
       miniMarketPtr%minimarket_empty = .true.
     endif
   END SUBROUTINE set_supermarket_empty
+
+
+  subroutine reset_multitime_market(miniMarketPtr)
+    ! Discard cached weather/diagnostic time slices while retaining the allocated
+    ! stacks, data sources and all single-time fields for the next forward run.
+    implicit none
+    type(mini_market_of_stacks), intent(inout) :: miniMarketPtr
+    type(meteo_data_source) :: mds
+    integer :: i, j
+
+    if (.not. miniMarketPtr%stack_multiTime_initialized) return
+    do i = 1, size(miniMarketPtr%stacks_multiTime,1)
+      do j = 1, size(miniMarketPtr%stacks_multiTime,2)
+        if (fu_stack_empty(miniMarketPtr%stacks_multiTime(i,j))) cycle
+        mds = fu_met_src(miniMarketPtr%stacks_multiTime(i,j))
+        call set_stack_empty(miniMarketPtr%stacks_multiTime(i,j))
+        if (error) return
+        call set_met_src(miniMarketPtr%stacks_multiTime(i,j), mds)
+        if (error) return
+      enddo
+    enddo
+    miniMarketPtr%obstimes = time_missing
+    miniMarketPtr%DQ_unprocessed_times = time_missing
+    miniMarketPtr%replace_earliest = .true.
+    do i = 1, size(miniMarketPtr%hit_list)
+      nullify(miniMarketPtr%hit_list(i)%fp)
+    enddo
+    miniMarketPtr%hit_list_pointer = 0
+    miniMarketPtr%minimarket_empty = .true.
+    if (miniMarketPtr%stack_singleTime_initialized) then
+      do i = 1, size(miniMarketPtr%stacks_singleTime)
+        if (fu_stack_empty(miniMarketPtr%stacks_singleTime(i))) cycle
+        miniMarketPtr%minimarket_empty = .false.
+        exit
+      enddo
+    endif
+  end subroutine reset_multitime_market
 
 
   ! ***************************************************************
@@ -3642,78 +3680,26 @@ call msg('')
   ! ***************************************************************
 
   logical function fu_if_time_covered_by_maket(mm, reftime)
-    !
-    ! Checks if refime is between some times in the market
-    ! Not thread-safe
-    !! We assume that not more than one time changed between the calls
-    !! and the new latesttime appears next to the old latest
-    IMPLICIT NONE
+    ! Check the actual bounds of this market. A rewind can replace all time
+    ! slots at once, and other markets can have different numbers of slots.
+    implicit none
+    type(mini_market_of_stacks), intent(in) :: mm
+    type(silja_time), intent(in) :: reftime
+    integer :: iSide
 
-    ! Imported parameters
-    type(mini_market_of_stacks),  intent(in) :: mm
-    TYPE(silja_time), INTENT (in) :: reftime
-
-    ! Local declarations:
-    TYPE(silja_stack), POINTER :: stack
-    INTEGER :: i, iOff, n_times, it, iSide, n_sides
-    integer, save :: itime_latest = int_missing !! Store this thing to speedup the search
-    integer, save :: itime_earliest = int_missing !! Store this thing to speedup the search
-    character(len=*), parameter :: sub_name = 'fu_if_time_covered_by_maket'
-
-
-
-
-    fu_if_time_covered_by_maket = .FALSE.
-
-
+    fu_if_time_covered_by_maket = .false.
     if (.not. mm%stack_multiTime_exists) return
-    if (.not. allocated (mm%obstimes) ) return
-
-    !! In boundary market the times for unused sides are undefined
-    !! We have to find a defined one
-    n_sides = size(mm%obstimes,1)
-    if (n_sides > 1) then 
-      do iSide = 1,n_sides
-       if (defined(mm%obstimes(iSide,1))) exit
-      enddo
-      if (iSide>n_sides) return
-    else
-      iSide = 1 
-    endif
-
-    if (.not. defined(mm%obstimes(iSide,1))) return
+    if (.not. allocated(mm%obstimes)) return
+    if (size(mm%obstimes,2) < 2) return
+    ! In the boundary market some sides can be unused.
+    do iSide = 1, size(mm%obstimes,1)
+      if (defined(mm%obstimes(iSide,1))) exit
+    enddo
+    if (iSide > size(mm%obstimes,1)) return
     if (.not. defined(mm%obstimes(iSide,2))) return
-
-    n_times = size(mm%obstimes,2)
-    if (itime_earliest < 1)  itime_earliest= 1
-    if (itime_latest < 1)  itime_latest = 2
-  
-    !adjust earliest if needed
-    do iOff = -1,1,2
-      it = modulo(itime_earliest + ioff -1,n_times)+1
-      if (defined (mm%obstimes(iSide,it))) then
-        if (mm%obstimes(iSide,it) < mm%obstimes(iSide,itime_earliest)) then
-          itime_earliest = it
-          exit
-        endif
-      endif
-    enddo
-
-    !adjust latest if needed
-    do iOff = -1,1,2 
-      it = modulo(itime_latest + ioff -1,n_times)+1
-      if (defined (mm%obstimes(iSide,it))) then
-        if (mm%obstimes(iSide,it) > mm%obstimes(iSide,itime_latest)) then
-          itime_latest = it
-          exit
-        endif
-      endif
-    enddo
-
-    fu_if_time_covered_by_maket = (reftime <= mm%obstimes(iSide,itime_latest)) &
-                           &.and. (reftime >= mm%obstimes(iSide,itime_earliest))
-
-  END function fu_if_time_covered_by_maket
+    fu_if_time_covered_by_maket = (reftime >= fu_earliest_time(mm%obstimes(iSide,:))) &
+                           & .and. (reftime <= fu_latest_time(mm%obstimes(iSide,:)))
+  end function fu_if_time_covered_by_maket
 
 
   ! ***************************************************************

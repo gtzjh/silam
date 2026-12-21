@@ -32,6 +32,8 @@ SIGMA = 6.0
 GRAD_TOL = 0.01
 COST_TOL = 0.001
 MIN_SIGNAL = 1e-10
+GRADIENT_RECORD_RTOL = 8 * np.finfo(np.float32).eps
+GRADIENT_RECORD_COLUMNS = 3
 MIN_PASSES = 2
 MASS_INVENTORY_COLUMNS = 7
 CPU_COUNT = 4
@@ -49,6 +51,10 @@ COST = re.compile(
     rf"Iter\s+0:\s+\[obs\]\s*\+\s*\[b_emis\]\s*=\s*"
     rf"({NUMBER})\s*\+\s*({NUMBER})\s*=\s*({NUMBER})"
 )
+CONTROL_GRADIENT_HEADER = re.compile(
+    rf"# exact_v5_control_gradient count=\s*(\d+)\s+xscale=\s*({NUMBER})"
+)
+GRADIENT_LOG = re.compile(rf"\|\|grad\|\|\s*=\s*({NUMBER})")
 LOG_FILE = re.compile(
     r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)"
 )
@@ -84,6 +90,91 @@ def require(condition: object, message: object) -> None:
     """Fail even if Python is invoked with optimization."""
     if not condition:
         raise AssertionError(message)
+
+
+def read_control_gradient(
+    grads_path: Path,
+    raw_field: np.ndarray,
+    background_field: np.ndarray,
+    runtime_log: str,
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Validate the unshifted and legacy optimizer gradients."""
+    diagnostic = grads_path.with_name(
+        grads_path.name + ".control-gradient.txt"
+    )
+    with diagnostic.open(encoding="utf-8") as gradient_stream:
+        header = CONTROL_GRADIENT_HEADER.fullmatch(
+            gradient_stream.readline().strip()
+        )
+        if header is None:
+            message = (
+                f"Invalid control-gradient diagnostic header: {diagnostic}"
+            )
+            raise AssertionError(message)
+        count = int(header[1])
+        xscale = float(header[2])
+        entries = np.loadtxt(
+            gradient_stream, dtype=float, comments=None, ndmin=2
+        )
+    require(count == NX * NY, "Unexpected optimizer gradient dimension")
+    require(
+        entries.shape == (count, GRADIENT_RECORD_COLUMNS),
+        "Incomplete optimizer gradient rows",
+    )
+    require(np.isfinite(entries).all(), "Nonfinite optimizer gradient")
+    np.testing.assert_array_equal(entries[:, 0], np.arange(1, count + 1))
+    require(np.isfinite(xscale) and xscale > 0, "Invalid optimizer xscale")
+    np.testing.assert_allclose(
+        xscale,
+        np.float32(100) / np.sqrt(np.float32(count)),
+        rtol=GRADIENT_RECORD_RTOL,
+        atol=0,
+    )
+    unshifted = entries[:, 1].reshape(NY, NX)
+    optimizer = entries[:, 2].reshape(NY, NX)
+    # The unshifted vector is native default real. L-BFGS divides by
+    # the default-real xscale before conversion to optimizer precision.
+    native_gradient = unshifted.astype(np.float32)
+    np.testing.assert_array_equal(unshifted, native_gradient)
+    np.testing.assert_allclose(
+        optimizer,
+        native_gradient / np.float32(xscale),
+        rtol=GRADIENT_RECORD_RTOL,
+        atol=0,
+    )
+    norms = GRADIENT_LOG.findall(runtime_log)
+    require(len(norms) == 1, "Missing unique initial gradient norm")
+    reported_norm = float(norms[0])
+    require(
+        np.isfinite(reported_norm) and reported_norm > 0,
+        "Invalid initial gradient norm",
+    )
+    computed_norm = float(np.linalg.norm(unshifted))
+    np.testing.assert_allclose(
+        computed_norm, reported_norm, rtol=GRADIENT_RECORD_RTOL, atol=0
+    )
+    # Identity covariance, unit physical background, and zero initial
+    # increment imply that GrADS is the rounded sum of background and g.
+    np.testing.assert_array_equal(
+        raw_field, background_field.astype(np.float32) + native_gradient
+    )
+    with diagnostic.open("rb") as gradient_stream:
+        diagnostic_hash = hashlib.file_digest(
+            gradient_stream, "sha256"
+        ).hexdigest()
+    details = {
+        "path": str(diagnostic),
+        "sha256": diagnostic_hash,
+        "count": count,
+        "xscale": xscale,
+        "native_logged_norm": reported_norm,
+        "unshifted_norm": computed_norm,
+        "optimizer_norm": float(np.linalg.norm(optimizer)),
+        "max_legacy_rounding_error": float(
+            np.max(np.abs((raw_field - background_field) - unshifted))
+        ),
+    }
+    return unshifted, details
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -774,12 +865,26 @@ for phase in (cases[:1], cases[1:]):
                 np.array_equal(control, background),
                 "A11 exact: np.array_equal(control, background)",
             )
-            gradient = raw_gradient - background
+            legacy_gradient = raw_gradient - background
+            gradient, gradient_record = read_control_gradient(
+                paths[0],
+                raw_gradient,
+                background,
+                log,
+            )
+            require(
+                np.all(legacy_gradient[sparse_mask == 0] == 0),
+                "Nonzero legacy gradient outside emitting cells",
+            )
             require(
                 np.all(gradient[sparse_mask == 0] == 0),
-                "Nonzero gradient outside emitting cells",
+                "Nonzero unshifted gradient outside emitting cells",
             )
             run_evidence["native_cost"] = native_cost
+            run_evidence["control_gradient_diagnostic"] = gradient_record
+            run_evidence["legacy_gradient_at_sources"] = [
+                float(legacy_gradient[cell]) for cell in selected
+            ]
             run_evidence["gradient_at_sources"] = [
                 float(gradient[cell]) for cell in selected
             ]

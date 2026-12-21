@@ -107,7 +107,9 @@ contains
     type(silja_time) :: reftime, observation_end
     type(silja_interval) :: periodTmp
     logical :: station_nodes, observe_step, record_exact_step
-    integer :: exact_steps, trace_steps
+    integer :: exact_steps, trace_steps, rebuild_steps, iRebuild
+    type(silja_time) :: rebuild_start, rebuild_now
+    type(silja_interval) :: meteo_shift
     logical, allocatable :: threshold_grid_valid(:,:), threshold_column_valid(:,:,:)
     type(silam_species), dimension(:), pointer :: pSpecies
     integer, save :: call_counter = 0
@@ -173,6 +175,58 @@ contains
           & num_steps < exact_steps .or. .not. simrules%ifRunDispersion) then
         call set_error('Invalid forward window for the exact V5 trajectory', sub_name)
         return
+      endif
+    endif
+
+    ! Exact V5 reads the recorded trajectory in reverse without moving the
+    ! weather markets back in time. Rebuild their dynamic caches before the
+    ! next forward trial (including the selected-control replay).
+    if (simrules%darules%exact_v5_adjoint .and. fu_interval_positive(simrules%timestep) &
+        & .and. .not. first_step) then
+      meteo_shift = fu_meteo_time_shift(wdr)
+      if (defined(meteo_ptr%time_present)) then
+        if (simrules%startTime + meteo_shift <= meteo_ptr%time_present) then
+          call msg('Exact V5 rewinding dynamic meteorological caches to ' + fu_str(simrules%startTime))
+          call reset_multitime_market(meteoMarketPtr)
+          if (error) return
+          call reset_multitime_market(dispersionMarketPtr)
+          if (error) return
+          call reset_multitime_market(outputMarketPtr)
+          if (error) return
+          if (fu_ifReadBoundaries(simrules%IniBoundaryRules)) then
+            call reset_multitime_market(BCMarketPtr)
+            if (error) return
+          endif
+
+          ! Daily meteorological means depend on the previous UTC day's
+          ! accumulations. Recreate those diagnostics from their input files,
+          ! stopping before the first model step. Do not advance the cloud or
+          ! record/read source trajectories during this diagnostic preparation.
+          rebuild_start = fu_start_of_day_utc(simrules%startTime + meteo_shift) - one_day - meteo_shift
+          if (rebuild_start < fu_start_time(wdr)) rebuild_start = fu_start_time(wdr)
+          rebuild_steps = ceiling(fu_sec8(simrules%startTime - rebuild_start) / fu_sec8(simrules%timestep))
+          rebuild_steps = min(rebuild_steps, &
+                            & nint(fu_sec8(simrules%startTime - fu_start_time(wdr)) / fu_sec8(simrules%timestep)))
+          ! With no pre-assimilation step, prepare the first step as in the
+          ! original model initialization, before collecting its initial output.
+          do iRebuild = max(1,rebuild_steps), 1, -1
+            rebuild_now = simrules%startTime - simrules%timestep * min(iRebuild,rebuild_steps)
+            reftime = rebuild_now + simrules%timestep / 2. + meteo_shift
+            ifNeedNewData = .not. fu_if_time_covered_by_maket(meteoMarketPtr, reftime)
+            if (error) return
+            call prepare_meteo(wdr, simrules%iComputationAccuracy, simrules%diagnosticRules, &
+                               & meteo_input_dyn_shopping_list, meteo_full_dyn_shopping_list, &
+                               & disp_dyn_shopping_list, disp_stat_shopping_list, &
+                               & fu_output_dyn_shopping_list(OutDef, rebuild_now), &
+                               & fu_output_st_shopping_list(OutDef, rebuild_now), &
+                               & meteo_ptr, disp_buf_ptr, output_buf_ptr, rebuild_now, simrules%timestep, &
+                               & meteoMarketPtr, dispersionMarketPtr, outputMarketPtr, ifNeedNewData, &
+                               & simrules%ifRunDispersion, iRebuild == max(1,rebuild_steps))
+            if (error) return
+          enddo
+          call msg('Exact V5 meteorological cache rebuilt through ' + fu_str(rebuild_now) + &
+                   & ', bracket: ' + fu_str(meteo_ptr%time_past) + ' to ' + fu_str(meteo_ptr%time_future))
+        endif
       endif
     endif
 
@@ -319,6 +373,10 @@ contains
 
         
       if(error)EXIT loop_over_time
+      if (simrules%darules%exact_v5_trace) then
+        call msg('Exact V5 weather bracket at ' + fu_str(now) + ': ' + &
+                 & fu_str(meteo_ptr%time_past) + ' to ' + fu_str(meteo_ptr%time_future))
+      endif
 
 !!
 !! DEBUG only: a massive dump of the meteofield features

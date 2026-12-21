@@ -2576,7 +2576,7 @@ CONTAINS
                          & meteo_ptr, disp_buf_ptr, output_buf_ptr, &
                          & now, timestep, &
                          & meteoMarketPtr, dispersionMarketPtr, outputMarketPtr, ifGotNewMeteoData, &
-                         & ifRunDispersion)
+                         & ifRunDispersion, ifResetRealtimeValidity)
 
     ! Acquire needed meteo and set all buffers
 
@@ -2598,6 +2598,7 @@ CONTAINS
     type(mini_market_of_stacks), pointer :: meteoMarketPtr, dispersionMarketPtr, outputMarketPtr
     logical, intent(inout) :: ifGotNewMeteoData
     logical, intent(in) :: ifRunDispersion
+    logical, intent(in), optional :: ifResetRealtimeValidity
 
     CHARACTER (LEN=fnlen) :: command_string = ' '
     type(silja_time) :: reftime
@@ -2650,7 +2651,7 @@ CONTAINS
                                   & wdr, &                          ! weather data rules
                                   & diagRules, &           ! diagnostic rules
                                   & ifGotNewMeteoData, &   ! if new meteo data avaialble
-                                  & now, timestep)       ! now, step & weight of past-meteo time
+                                  & now, timestep, ifResetRealtimeValidity)
     call stop_count(chCounterNm = command_string)
   end subroutine prepare_meteo
 

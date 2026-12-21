@@ -788,7 +788,7 @@ MODULE diagnostic_variables
                                       & wdr, &
                                       & diagnostic_rules, &
                                       & ifNewMeteoData, &
-                                      & now, timestep)
+                                      & now, timestep, ifResetRealtimeValidity)
     !
     ! This is the main umbrella for deriving the diagnostic variables of all types.
     ! For meteo-only diagnosing it uses the existing derived_field_quantities modules
@@ -812,6 +812,7 @@ MODULE diagnostic_variables
     type(silja_wdr), intent(in) :: wdr
     type(Tdiagnostic_rules), intent(inout) :: diagnostic_rules
     logical, intent(in) :: ifNewMeteoData
+    logical, intent(in), optional :: ifResetRealtimeValidity
     
     ! Local variables
     type(silja_time), save :: valid_border_time_1 = really_far_in_past, &
@@ -868,8 +869,14 @@ MODULE diagnostic_variables
 
     !
     ! Need to update real-time meteo fields prior to start making dispersion ones.
-    ! valid_border_time_1, valid_border_time_2 are remembered through the model run
-    ! do not reset them
+    ! Remember validity during a continuous model run. Rebuilding the weather
+    ! cache after a rewind also invalidates the previous run's time bounds.
+    if (present(ifResetRealtimeValidity)) then
+      if (ifResetRealtimeValidity) then
+        valid_border_time_1 = really_far_in_past
+        valid_border_time_2 = really_far_in_past
+      endif
+    endif
     !
     if(fu_between_times(now + meteo_time_shift + timestep * 0.5, &
                       & valid_border_time_1, valid_border_time_2, .true.))then

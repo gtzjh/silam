@@ -40,6 +40,7 @@ EAST_LONGITUDE = 13
 NEARBY_CELLS_SQUARED = 9
 RTOL, ATOL = 1e-4, 1e-6
 COORD_TOL = 5e-6
+STATION_OFFSET_DEG = 0.05 / 4
 LON = 8.525 + 0.05 * np.arange(NX)
 LAT = 47.025 + 0.05 * np.arange(NY)
 LEVELS = [25, 100, 350, 1050, 2550, 5050]
@@ -51,6 +52,7 @@ COST = re.compile(
 LOG_FILE = re.compile(
     r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)"
 )
+SERIAL_BANNER = re.compile(r"(?m)^[ \t]*Serial version[ \t]*$")
 FALLBACK = re.compile(
     r"fallback\s+to\s+background|reverting\s+to\s+background|"
     r"all assimilations failed|requested step is beyond the trajectory|"
@@ -113,9 +115,29 @@ sys.stdout.write(f"A11 exact evidence {evidence}\n")
 sys.stdout.flush()
 
 code_sha = os.environ["CODE_SHA"]
+model_code_sha = os.environ.get("A11_MODEL_CODE_SHA", code_sha)
+require(re.fullmatch(r"[0-9a-f]{40}", code_sha), "Invalid test commit SHA")
+require(
+    re.fullmatch(r"[0-9a-f]{40}", model_code_sha),
+    "Invalid binary build commit SHA",
+)
 commands = (
     (["git", "rev-parse", "HEAD"], code_sha),
     (["git", "diff", "--exit-code", "HEAD", "--"], ""),
+    (
+        [
+            "git",
+            "diff",
+            "--exit-code",
+            model_code_sha,
+            code_sha,
+            "--",
+            "source",
+            "build",
+            "ini",
+        ],
+        "",
+    ),
     (["sha256sum", "-c", str(runs / "binary.sha256")], f"{binary}: OK"),
 )
 for verification, expected_stdout in commands:
@@ -130,6 +152,7 @@ for verification, expected_stdout in commands:
         "Model binary or source identity differs from the approved run",
     )
 result["code_sha"] = code_sha
+result["model_code_sha"] = model_code_sha
 
 cpu_spec = os.environ["A11_CPUSET"]
 affinity = sorted(os.sched_getaffinity(0))
@@ -500,14 +523,16 @@ def prepare_case(case_role: str, change_vector: tuple[float, ...]) -> Path:
     if case_role == "exact":
         cov_file = case_path / "cov.ini"
         cov_file.write_text(covariance, encoding="utf-8")
+        # The model uses floor on default-real grid coordinates. Put a
+        # synthetic station a quarter cell inside its intended grid.
         (case_path / "stations.prn").write_text(
             "".join(
-                f"station = AX{index} {LAT[iy]:.8f} "
-                f"{LON[ix]:.8f} 0 AX{index}\n"
+                f"station = AX{index} {LAT[iy] + STATION_OFFSET_DEG:.8f} "
+                f"{LON[ix] + STATION_OFFSET_DEG:.8f} 0 AX{index}\n"
                 for index, (iy, ix) in enumerate(sites)
             )
-            + f"station = AXE {LAT[sites[0][0]]:.8f} "
-            f"{LON[sites[0][1]]:.8f} 0 AXE\n",
+            + f"station = AXE {LAT[sites[0][0]] + STATION_OFFSET_DEG:.8f} "
+            f"{LON[sites[0][1]] + STATION_OFFSET_DEG:.8f} 0 AXE\n",
             encoding="utf-8",
         )
         record_lines = [
@@ -609,15 +634,23 @@ for phase in (cases[:1], cases[1:]):
             json.dumps(result, indent=2) + "\n", encoding="utf-8"
         )
         require(run_evidence["exit"] == 0, case)
-        native = LOG_FILE.findall(
-            (case / "run.log").read_text(encoding="utf-8", errors="replace")
+        # The pre-runtime section contains a compile-time Git diff.
+        stdout_text = (case / "run.log").read_text(
+            encoding="utf-8", errors="replace"
         )
+        stdout_banners = list(SERIAL_BANNER.finditer(stdout_text))
+        require(len(stdout_banners) == 1, "Missing unique stdout runtime")
+        native = LOG_FILE.findall(stdout_text[stdout_banners[0].end() :])
+        require(len(native) == 1, "Missing unique native log name")
+        log_path = (case / native[0].strip()).resolve()
         require(
-            len(native) == 1,
-            case,
+            log_path.is_file() and log_path.is_relative_to(case),
+            "Invalid native log path",
         )
-        log_path = case / native[0].strip()
         log = log_path.read_text(encoding="utf-8", errors="replace")
+        runtime_banners = list(SERIAL_BANNER.finditer(log))
+        require(len(runtime_banners) == 1, "Missing unique native runtime")
+        log = log[runtime_banners[0].end() :]
         require(
             not FALLBACK.search(log),
             case,

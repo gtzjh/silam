@@ -70,6 +70,22 @@ EXPECTED_METRICS = 12
 EXPECTED_CASES = 6
 PAIRED_DAYS = 2
 FIRST_OBS = 8
+RUNTIME_BANNER = "Serial version\n"
+REPLAY_MARKER = "4DVAR: Will do final forecast\n"
+# SILAM logs source lines from its compile-time Git diff before startup.
+COMPILE_DIFF = (
+    "Output of svn diff at source\n"
+    "diff --git a/source/da_driver.silam.mod.f90 "
+    "b/source/da_driver.silam.mod.f90\n"
+    "+        call msg('assimilate returned with error, "
+    "fallback to background'// &\n"
+    "+        call da_msg('Will do final forecast')\n"
+    "+        call da_msg('L-BFGS-B had an error')\n"
+    "diff --git a/source/dispersion_supplementary.silam.mod.f90 "
+    "b/source/dispersion_supplementary.silam.mod.f90\n"
+    '+        call msg("In run_dispersion, before loop forward")\n'
+    '+        call msg("In run_dispersion, after loop forward")\n'
+)
 state = np.zeros((80, 120))
 state[0, 0] = 0.5
 birch = state * 0.1
@@ -449,16 +465,19 @@ for year in years:
                 + source_rows[0]
                 + "\n"
                 + after
-                + "Will do final forecast\n"
+                + REPLAY_MARKER
                 + final_begin
                 + "\n".join(source_rows)
                 + "\n"
                 + "".join(replay_scaled)
                 + after
             )
-        native.write_text(native_text, encoding="utf-8")
+        header = (
+            COMPILE_DIFF if experiment == "EXP2" else ""
+        ) + RUNTIME_BANNER
+        native.write_text(header + native_text, encoding="utf-8")
         (case / "run.log").write_text(
-            "Log file: native.log\n", encoding="utf-8"
+            header + "Log file: native.log\n", encoding="utf-8"
         )
         (case / "resources.log").write_text(
             "Exit status: 0\n", encoding="utf-8"
@@ -601,16 +620,32 @@ for year in years:
         encoding="utf-8",
     )
 
-# Reject missing cases, leakage and absent boundary budgets.
+# Reject incomplete, contaminated or failed runtime evidence.
 bad_case = fixture / "2021/EXP3"
-actions = (
-    "missing_group",
-    "leakage",
+runtime_faults = {
+    "duplicate_banner": RUNTIME_BANNER,
+    "duplicate_replay": REPLAY_MARKER,
+    "fallback": "assimilate returned with error, fallback to background\n",
+    "optimizer_error": "4DVAR: L-BFGS-B had an error\n",
+    "trajectory_error": "Requested step is beyond the trajectory\n",
+    "exact_failure": (
+        "Exact V5 assimilation failed; stopping without background fallback\n"
+    ),
+}
+native_log_actions = (
     "missing_balance",
     "missing_scaled_step",
     "missing_raw_injection",
     "legacy_raw_bias",
+    "missing_banner",
+    "missing_replay",
+    *runtime_faults,
+)
+actions = (
     "complete",
+    "missing_group",
+    "leakage",
+    *native_log_actions,
 )
 for action in actions:
     out = evidence / action
@@ -624,12 +659,7 @@ for action in actions:
             original + "DEBAMB POLLEN_BIRCH 2020 3 11 23 48 1 6\n",
             encoding="utf-8",
         )
-    elif action in {
-        "missing_balance",
-        "missing_scaled_step",
-        "missing_raw_injection",
-        "legacy_raw_bias",
-    }:
+    elif action in native_log_actions:
         edited_case = (
             bad_case if action == "missing_balance" else fixture / "2020/EXP2"
         )
@@ -645,15 +675,19 @@ for action in actions:
             )
             modified = original.replace(missing_row, "", 1)
         elif action == "missing_raw_injection":
-            pre_replay, marker, replay = original.partition(
-                "Will do final forecast\n"
-            )
+            pre_replay, marker, replay = original.partition(REPLAY_MARKER)
             missing_row = next(
                 line
                 for line in replay.splitlines(keepends=True)
                 if "__src" in line
             )
             modified = pre_replay + marker + replay.replace(missing_row, "", 1)
+        elif action == "missing_banner":
+            modified = original.replace(RUNTIME_BANNER, "", 1)
+        elif action == "missing_replay":
+            modified = original.replace(REPLAY_MARKER, "", 1)
+        elif action in runtime_faults:
+            modified = original + runtime_faults[action]
         else:
             modified = original
         edited.write_text(modified, encoding="utf-8")
@@ -700,12 +734,7 @@ for action in actions:
         withheld.rename(bad_case)
     elif action == "leakage":
         edited.write_text(original, encoding="utf-8")
-    elif action in {
-        "missing_balance",
-        "missing_scaled_step",
-        "missing_raw_injection",
-        "legacy_raw_bias",
-    }:
+    elif action in native_log_actions:
         edited.write_text(original, encoding="utf-8")
         seal.write_text(saved_seal, encoding="utf-8")
         receipt_path.write_text(original_receipt, encoding="utf-8")
@@ -726,6 +755,14 @@ for action in actions:
             ),
             "missing_raw_injection": "raw source receipt mismatch",
             "legacy_raw_bias": "legacy biased raw source receipt",
+            "missing_banner": "missing unique native runtime banner",
+            "duplicate_banner": "missing unique native runtime banner",
+            "missing_replay": "missing unique final replay marker",
+            "duplicate_replay": "missing unique final replay marker",
+            "fallback": "native assimilation failure",
+            "optimizer_error": "native assimilation failure",
+            "trajectory_error": "native assimilation failure",
+            "exact_failure": "native assimilation failure",
         }[action]
         if not (expected_error in call.stderr):
             message = call.stderr

@@ -130,6 +130,15 @@ state_fraction: np.ndarray | None = None
 state_hash = ""
 MASS_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
 STAMP_REGEX = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}):(\d+\.\d+)"
+SERIAL_BANNER = re.compile(r"(?m)^[ \t]*Serial version[ \t]*$")
+REPLAY_MARKER = re.compile(r"(?m)^[ \t]*4DVAR: Will do final forecast[ \t]*$")
+DA_FAILURE = re.compile(
+    r"fallback\s+to\s+background|reverting\s+to\s+background|"
+    r"all assimilations failed|requested step is beyond the trajectory|"
+    r"abnormal termination ABNO|L-BFGS-B had an error|"
+    r"Exact V5 assimilation failed; stopping without background fallback",
+    re.IGNORECASE,
+)
 source_pattern = re.compile(
     rf"{SPECIES}\S*__src {STAMP_REGEX}\s+({MASS_NUMBER})"
 )
@@ -317,6 +326,19 @@ for yi, year in enumerate(years):
             parser.exit(
                 1, f"{label}: budget receipt native log hash mismatch\n"
             )
+        # SILAM logs its compile-time Git diff before the serial banner.
+        log = native.read_text(encoding="utf-8", errors="replace")
+        banners = list(SERIAL_BANNER.finditer(log))
+        if len(banners) != 1:
+            parser.exit(1, f"{label}: missing unique native runtime banner\n")
+        log = log[banners[0].end() :]
+        if failure := DA_FAILURE.search(log):
+            parser.exit(
+                1, f"{label}: native assimilation failure: {failure[0]}\n"
+            )
+        replay_markers = list(REPLAY_MARKER.finditer(log))
+        if experiment == "EXP2" and len(replay_markers) != 1:
+            parser.exit(1, f"{label}: missing unique final replay marker\n")
         for name in ("daily.csv", "station_metadata.csv"):
             path = obs_dir / name
             digest = input_hashes[str(path.relative_to(runs))]
@@ -714,14 +736,9 @@ for yi, year in enumerate(years):
         emission_maps[yi, ei] = flux_maps[0]
 
         # Budget only the spin-up and selected replay of a 4D-VAR log.
-        log = native.read_text(encoding="utf-8", errors="replace")
         segments = list(forward_pattern.finditer(log))
         if experiment == "EXP2":
-            anchor = log.find("Will do final forecast")
-            if anchor < 0 or log.count("Will do final forecast") != 1:
-                parser.exit(
-                    1, f"{label}: missing unique final replay marker\n"
-                )
+            anchor = replay_markers[0].end()
             segments = [
                 match
                 for match in segments

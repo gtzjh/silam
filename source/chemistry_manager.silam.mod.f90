@@ -20,6 +20,7 @@ module chemistry_manager
   use source_terms_general
   use optical_density
   use depositions
+  use exact_v5_tape, only: v5_tape_record, v5_wet
   use chem_dep_passive
   use chem_dep_pollen
   use chem_dep_sulphur_dmat
@@ -1632,9 +1633,16 @@ end do
              tla_column => fu_get_tla_column(tla_traj, scavAny, ix, iy)
            end if
 
-           call scavenge_column(mapTransport, mapWetDep, garb_array, tla_column, seconds, &
-                & chemRules%rulesDeposition, chemRules%low_mass_trsh, metdat_col, ix, iy, pwc_col, &
-                & pHorizInterpStruct, pVertInterpStruct, ifHorizInterp, ifVertInterp, met_buf)
+           if (v5_tape_record) then
+             call scavenge_column(mapTransport, mapWetDep, garb_array, tla_column, seconds, &
+                  & chemRules%rulesDeposition, chemRules%low_mass_trsh, metdat_col, ix, iy, pwc_col, &
+                  & pHorizInterpStruct, pVertInterpStruct, ifHorizInterp, ifVertInterp, met_buf, &
+                  & wet_jac=v5_wet(:,:,:,ix,iy))
+           else
+             call scavenge_column(mapTransport, mapWetDep, garb_array, tla_column, seconds, &
+                  & chemRules%rulesDeposition, chemRules%low_mass_trsh, metdat_col, ix, iy, pwc_col, &
+                  & pHorizInterpStruct, pVertInterpStruct, ifHorizInterp, ifVertInterp, met_buf)
+           endif
            if(error)call set_error('Trouble with scavenging', sub_name)
         end if
       end do    ! nx

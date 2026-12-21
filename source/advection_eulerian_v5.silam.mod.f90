@@ -18,6 +18,7 @@ MODULE advection_eulerian_v5
   use depositions
   use ini_boundary_conditions
   use chemistry_manager
+  use exact_v5_tape
   use silam_partitioning
 
   !$ use OMP_LIB
@@ -39,6 +40,10 @@ MODULE advection_eulerian_v5
   public InitEulerAdvectionFields_v5
   public euler_adv_v5_input_needs
   public report_inout_mass_stuff_v5
+  public adv_euler_Galp_xy_v5_vjp, advect_mass_trislab, advect_mass_trislab_vjp
+  public diffusion_passengers_vjp, prepareDiffColumnPressure, prepare_diff_column_pressure_vjp
+  public adv_diffusion_vertical_v5_vjp, vertical_column_vjp
+  public make_diffusion_passengers
   public adv_euler_Galp_xy_v5
   public adv_diffusion_vertical_v5 !both abs and non-abs
       ! z- and eta- verticals, can work with R_down_meteo
@@ -57,14 +62,11 @@ MODULE advection_eulerian_v5
 
   ! Vertical helpers
   private prepareDiffCMvert
-  private prepareDiffColumnPressure
-  private make_diffusion_passengers
 
   ! Universal helpers
   private advect_cellboundaries
   private MASS_DISTRIBUTOR
   private advect_mass
-  private advect_mass_trislab
   private advect_mass_step
   private get_linestuff_from_boundaries
   private get_linestuff_from_mm
@@ -464,6 +466,17 @@ CONTAINS
     !
     wing_depths(northern_boundary:western_boundary) = &
             & (/wing_depth_n, wing_depth_s, wing_depth_e, wing_depth_w/)
+    if (v5_tape_record) then
+      if (any(wing_depths /= 0) .or. distributor_type /= advect_tri .or. pDispFlds%nSrc /= 1 .or. &
+          & pDispFlds%nSpecies /= 1) then
+        call set_error('Unsupported exact V5 horizontal configuration', 'adv_euler_Galp_xy_v5')
+        return
+      endif
+      if (moment_x%passengers(1)%nPassengers /= 0 .or. moment_y%passengers(1)%nPassengers /= 0) then
+        call set_error('Unsupported exact V5 horizontal passengers', 'adv_euler_Galp_xy_v5')
+        return
+      endif
+    endif
 
     neighbours = adv_mpi_neighbours
     where(neighbours == int_missing) neighbours = smpi_proc_null
@@ -606,6 +619,7 @@ CONTAINS
             cellmass_past   => pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr
             cellmass_future => pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr
 
+          call record_horizontal_input(pDispFlds, moment_x, moment_y, moment_z, ilev, iy, 1, arMinAdvMass(1))
           call get_linestuff_from_mm(pDispFlds, moment_x, moment_y, moment_z, iy, iLev, &
                  &   nx_dispersion, wing_depth_w, nx_dispersion_mpi, &
                &   1, ifLoopX, western_boundary, eastern_boundary, &
@@ -689,6 +703,7 @@ CONTAINS
          if (wing_depth_w > 0) mystuff%ifSkipCell(wing_depth_w+1) = .false. 
          if (wing_depth_e > 0) mystuff%ifSkipCell(wing_depth_w + nx_dispersion) = .false. 
 
+          call record_horizontal_geometry(mystuff, ilev, iy, 1, nx_dispersion_mpi)
           call advect_cellboundaries(mystuff%wind_right(0:nx_dispersion_mpi), &!Staggered
                      & mystuff%cellmass(1:nx_dispersion_mpi),  & ! non-staggered
                      &     mystuff%lineParams(0:nx_dispersion_mpi),  & !Staggered
@@ -1007,6 +1022,7 @@ call msg('Done checking')
           cellmass_past   => pDispBuf%p4d(m_ind)%past%p2d(ilev)%ptr
           cellmass_future => pDispBuf%p4d(m_ind)%future%p2d(ilev)%ptr
         
+          call record_horizontal_input(pDispFlds, moment_y, moment_x, moment_z, ilev, ix, 2, arMinAdvMass(1))
           call get_linestuff_from_mm(pDispFlds, moment_y, moment_x, moment_z, ix, iLev, &
                &   ny_dispersion, wing_depth_s,  ny_dispersion_mpi, &
                &   2, ifLoopY,  southern_boundary, northern_boundary, &
@@ -1091,6 +1107,7 @@ call msg('Done checking')
          if (wing_depth_s > 0) mystuff%ifSkipCell(wing_depth_s+1) = .false. 
          if (wing_depth_n > 0) mystuff%ifSkipCell(wing_depth_s + ny_dispersion) = .false. 
 
+          call record_horizontal_geometry(mystuff, ilev, ix, 2, ny_dispersion_mpi)
           call advect_cellboundaries(mystuff%wind_right(0:ny_dispersion_mpi), &!Staggered
                      & mystuff%cellmass(1:ny_dispersion_mpi),  & ! non-staggered
                      &     mystuff%lineParams(0:ny_dispersion_mpi),  & !Staggered
@@ -2113,6 +2130,7 @@ nPass = 0
     real(r8k) ::  ps, p2m
     integer :: timeSign
     real :: fVd, iVd2m ! deposition velocity for species according to KS2011
+    real(r8k) :: dvd_dzref
     real, dimension(:), pointer :: tmp_garbage, arMinAdvMass
     real, dimension(:), pointer :: cmDiff  !! Pointers to  the cmLine for diffusion  enable order flipping
                !! To point to      mystuff%cm_line(1:,iSpecies,iSrc) and  mystuff%moment_line_out(1:)
@@ -2230,13 +2248,35 @@ nPass = 0
     ifPoles(northern_boundary) = (pBBuf%iBoundaryType(northern_boundary) == polar_boundary_type)
     ifPoles(southern_boundary) = (pBBuf%iBoundaryType(southern_boundary) == polar_boundary_type)
 
+    if (v5_tape_record) then
+      if (nspecies /= 1 .or. nSrc /= 1 .or. distributor_type /= advect_tri .or. do_molec_diff .or. &
+           & any(ifPoles) .or. &
+           & (pBBuf%iBoundaryType(bottom_boundary) /= zero_boundary_type .and. &
+           &  pBBuf%iBoundaryType(bottom_boundary) /= surface_boundary_type) .or. &
+           & pBBuf%iBoundaryType(top_boundary) /= zero_boundary_type) then
+        call set_error("Unsupported exact vertical transport configuration", "adv_diffusion_vertical_v5")
+        return
+      endif
+      if (moment_z%passengers(1)%nPassengers /= 0) then
+        call set_error("Unsupported extra vertical passengers in exact transport", "adv_diffusion_vertical_v5")
+        return
+      endif
+      ! Preserve the actual map representation at entry, before the line
+      ! gather converts horizontal centres of mass to moments (or vice versa).
+      v5_vertical_input(1,:,:,:) = pDispFlds%arM(1,1,1:nz_dispersion,1:nx_dispersion,1:ny_dispersion)
+      v5_vertical_input(2,:,:,:) = moment_x%arM(1,1,1:nz_dispersion,1:nx_dispersion,1:ny_dispersion)
+      v5_vertical_input(3,:,:,:) = moment_y%arM(1,1,1:nz_dispersion,1:nx_dispersion,1:ny_dispersion)
+      v5_vertical_input(4,:,:,:) = moment_z%arM(1,1,1:nz_dispersion,1:nx_dispersion,1:ny_dispersion)
+      v5_vertical_meta = 0._r8k
+    endif
+
     !if(error)return
     
     !$OMP PARALLEL DEFAULT(NONE) &
     !$OMP & PRIVATE(ilev, ix, iy,  iLevMinDiff, iLevMaxDiff, iThread, mystuff, &
     !$OMP         &  ispecies,  ixMeteo, iyMeteo, indexMeteo,  iPass, nPass, &
     !$OMP         & jTmp, iTmp, ifSkipColumn, &
-    !$OMP         &  ifDryDep, fTemper, fRelHum, &
+    !$OMP         &  ifDryDep, fTemper, fRelHum, dvd_dzref, &
     !$OMP         & fMass,   dh1, dh2,&
     !$OMP         &  tmp_garbage, ftmp, indexDisp, ftmp1, &
     !$OMP         & fMinAdvectedMass,  fVd, iVd2m, p2m, cnc2mfrac1, cnc2mfrac2,  weight_up, ifColparamsNotReady, &
@@ -2251,7 +2291,8 @@ nPass = 0
     !$OMP        & ny_dispersion, nx_meteo,  fs_meteo, nz_meteo, disp_layer_top_m, a_met, b_met, &
     !$OMP        & arMinAdvMass, depRules, nz_dispersion, have_negatives, wdr,  ifAllMoments, &
     !$OMP        & pXCellSize, pYCellSize,  error, pcnc2m, EulerStuff,  total_bark, &
-    !$OMP        & ifPoles,  ifTalk, ifTunedRs, do_molec_diff, diffuse_cm_vert, maxpass, maxz)
+    !$OMP        & ifPoles,  ifTalk, ifTunedRs, do_molec_diff, diffuse_cm_vert, maxpass, maxz, &
+    !$OMP        & v5_tape_record, v5_vertical_meta)
 
 
     iThread = 0
@@ -2589,6 +2630,18 @@ endif
 if(ifTalk)call msg('Column valid??',(/ix,iy,iLev,iSpecies, iSrc/))
               
               if(.not. pDispFlds%ifColumnValid(iSrc,ix,iy)) cycle
+
+              if (v5_tape_record) then
+                v5_vertical_meta(1,0:nz_dispersion,ix,iy) = mystuff%lineParams(0:nz_dispersion)
+                v5_vertical_meta(2,0:nz_dispersion,ix,iy) = mystuff%lineParamsAdvected(0:nz_dispersion)
+                v5_vertical_meta(3,1:nz_dispersion,ix,iy) = mystuff%cellmass(1:nz_dispersion)
+                v5_vertical_meta(6,1:nz_dispersion,ix,iy) = 1._r8k
+                v5_vertical_meta(9,1,ix,iy) = seconds_abs
+                v5_vertical_meta(10,1,ix,iy) = 0._r8k
+                if (have_negatives) v5_vertical_meta(10,1,ix,iy) = 1._r8k
+                v5_vertical_meta(11,0,ix,iy) = 1._r8k ! valid column
+                v5_vertical_meta(12,0,ix,iy) = arMinAdvMass(iSpecies)
+              endif
               
               if (ifAdvFirst) then !! Avection first
                   cmDiff   => mystuff%moment_line_out
@@ -2696,6 +2749,7 @@ if(ifTalk)call msg('Starting vertical diffusion:',(/ix,iy,iLev,iSpecies/))
                 ! The srf-air interfacing resistance is mystuff%rho_over_R(0) but for matrix it is the A-B-C(1) 
                 ! that are at the interface. The 0-th elements are for underground layer
                 fVd = 0.
+                dvd_dzref = 0._r8k
 
                 if(mystuff%R_Surf(iSpecies) < -0.5)then
                   iLevMinDiff = 1
@@ -2718,16 +2772,37 @@ if(ifTalk)call msg('Starting vertical diffusion:',(/ix,iy,iLev,iSpecies/))
                   endif
                       
 
+                  if (v5_tape_record) then
+                    fVd = fu_get_vd(fTmp, pDispFlds%species(ispecies), indexMeteo, weight_past, &
+                                  & mystuff%R_Surf(ispecies), deprules%DryDepType, timeSign, iVd2m, dvd_dzref)
+                  else
                   fVd =   fu_get_vd(fTmp,  & ! Reference height in meters
                                   & pDispFlds%species(ispecies), & ! what to deposit
                                   & indexMeteo, weight_past, &  ! position in space and time
                                   & mystuff%R_Surf(ispecies), &    ! surface resistance 
                                   & deprules%DryDepType, timeSign, iVd2m) ! Depo rules
+                  endif
                 endif !! ifDryDep
 
 
                 mystuff%rho_over_R(0) = fVd * mystuff%rho_above(0)   ! same units as rho_over_R_up
                 mystuff%rho_over_R(nz_dispersion) = 0. ! hard cover above
+
+                if (v5_tape_record) then
+                  ! Coefficients and their local CM derivatives from this
+                  ! actual forward branch, before the implicit solve.
+                  v5_vertical_meta(4,0:nz_dispersion,ix,iy) = mystuff%g_over_deltaP(0:nz_dispersion)
+                  v5_vertical_meta(5,0:nz_dispersion,ix,iy) = mystuff%rho_over_R(0:nz_dispersion)
+                  if (diffuse_cm_vert) &
+                       & v5_vertical_meta(6,1:nz_dispersion,ix,iy) = mystuff%cm_relax_diff(1:nz_dispersion)
+                  call prepare_diff_column_pressure_derivatives(mystuff%g_over_deltaP, cmDiff, &
+                       & mystuff%rho_above, mystuff%PAbove, mystuff%r_down_met, mystuff%p_met, seconds_abs, &
+                       & v5_vertical_meta(7,0:nz_dispersion,ix,iy), v5_vertical_meta(8,0:nz_dispersion,ix,iy))
+                  if (ifDryDep .and. dh1*(0.5+CmDiff(1)) > 0.005) &
+                       & v5_vertical_meta(8,0,ix,iy) = dvd_dzref*dh1*mystuff%rho_above(0)
+                  v5_vertical_meta(9,0,ix,iy) = iLevMinDiff
+                  v5_vertical_meta(10,0,ix,iy) = N_time_steps
+                endif
 
 #ifdef DEBUG
               ! save masses before the diffusion for debugging purposes
@@ -5693,5 +5768,8 @@ subroutine make_molec_diffusion_passengers(xplus, xminus,  passengers, nz, Q)
 
   endsubroutine test_advect_cell
   
+
+#include "advection_eulerian_v5_trislab_adjoint.inc"
+#include "advection_eulerian_v5_diffusion_adjoint.inc"
 
 END MODULE advection_eulerian_v5

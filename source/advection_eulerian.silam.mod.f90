@@ -21,6 +21,7 @@ MODULE advection_eulerian
 !  use silam_levels
 !  use advection_eulerian_v4
   use advection_eulerian_v5
+  use exact_v5_tape, only: v5_tape_record, v5_x_first
 
   !$use OMP_LIB
 
@@ -32,6 +33,7 @@ MODULE advection_eulerian
 
   public InitEulerAdvectionFields
   public advect_eulerian_cloud
+  public set_v5_forward_order
   public fu_advection_centre_from_moment
   public fu_if_bulk_eulerian_advection
   public euler_adv_input_needs
@@ -46,6 +48,13 @@ MODULE advection_eulerian
 
 
 CONTAINS
+
+  ! Every DA trial starts at the very same physical time and initial cloud.
+  ! Restore the split order that a continuous forward integration uses there.
+  subroutine set_v5_forward_order(step_offset)
+    integer, intent(in) :: step_offset
+    ifXfirst = mod(step_offset, 2) == 0
+  end subroutine set_v5_forward_order
 
   ! ****************************************************************
 
@@ -248,6 +257,13 @@ CONTAINS
         !
 
         ifMoments = .false. ! Centers of mass in mass map
+        if (v5_tape_record) then
+          if (any(pBoundaryBuffer%iBoundaryType(1:5) /= zero_boundary_type)) then
+            call set_error('Exact V5 requires zero lateral and top boundaries', 'advect_eulerian_cloud')
+            return
+          endif
+          v5_x_first = ifXfirst
+        endif
         if (.not. ifXfirst) then
            counter_name = 'Vertical transport'
            call start_count(chCounterNm=counter_name)

@@ -127,6 +127,14 @@ SOURCEFILE: foreach my $file_path(@sourcefiles) {
 	    $deptree{$modname} = {'links',[], 'visited', 0};
 	    if ($fn eq "$rootfile.f90") { $root_module = $modname; }
 	}
+	elsif ($line =~ /^\s*#include\s+"([^"]+\.inc)"/) {
+	    # The included Fortran routine source is an input to this module's object.
+	    my $include = $1;
+	    if (defined($fmake)) {
+	        print $fmake "${srcdirname}$include ";
+	        print $fh_make_simple "${srcdirname}$include ";
+	    }
+	}
 	elsif  ($line =~ /^ *(?:\!\$)? *use /i) {
 	    # Then check the USE statements (note the !$ conditional before possible omp_lib).
 	    ($uses) = ($line =~ /^ *(?:\!\$)? *use +(\w*)/i);

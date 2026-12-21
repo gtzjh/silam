@@ -25,6 +25,7 @@ END_LIST = dispersion_parameters
 
 LIST = DATA_ASSIMILATION
    method = 4D_SEQ
+   exact_v5_adjoint = YES
    control_variable = emission_correction
    analysis_substance = POLLEN_BIRCH
    cov_setup_emission = $S/ini/cov_birch.ini

@@ -10,6 +10,10 @@ module da_interface
 !  use silam_partitioning, only : smpi_ens_size
 !  use da_common
   use dispersion_supplementary
+  use exact_v5_tape
+  use advection_eulerian_v5, only: adv_euler_Galp_xy_v5_vjp, adv_diffusion_vertical_v5_vjp, advect_tri
+  use chem_dep_pollen, only: transformation_pollen, fu_pollen_chemistry_inactive
+  use depositions, only: exact_wet_adjoint, DryD_KS2011_TF, scav2018
 
   !private
   
@@ -1174,6 +1178,7 @@ contains
       return
     end if
 
+    if (model%rules%darules%exact_v5_adjoint .and. v5_tape_active) call v5_tape_close()
     if (model%obs_ptr%hasObservations) call reset_all(model%obs_ptr, .true.)
     call control2cloud(control, model, handle_negatives=fu_mode(control) == da_initial_state)
     call model_forward(model, model%obs_ptr, model%rules, make_output=.true.) 
@@ -1265,7 +1270,15 @@ contains
       !
       ! 4d-var or h-matrix
       !
+      if (model%rules%darules%exact_v5_adjoint) then
+        call begin_exact_model_tape(model)
+        if (error) return
+      endif
       call model_forward(model, model%obs_ptr, model%rules)
+      if (model%rules%darules%exact_v5_adjoint) then
+        if (.not. error) call v5_tape_finish_forward()
+        if (error) call v5_tape_close()
+      endif
     else
       call set_error('Bad assimilation method', 'obs_from_mdl')
       return
@@ -1309,6 +1322,10 @@ contains
 !!$      processor_is_set = .true.
 !!$    end if
 
+    if (model%rules%darules%exact_v5_adjoint) then
+      call exact_model_gradient(model, gradient)
+      return
+    endif
     processor_ptr => fu_emission_processor_ptr(model%cloud)
     if (defined(processor_ptr)) call zero_processor(processor_ptr)
     if (debug_level > 0) then
@@ -1380,6 +1397,185 @@ contains
     end subroutine reset_control_species
 
   end subroutine get_obs_grad
+
+  subroutine begin_exact_model_tape(model)
+    type(model_container), intent(in) :: model
+    type(Tmass_map), pointer :: mass, emission
+    type(Tdynamics_rules) :: dyn
+    type(Tchem_rules) :: chem
+    type(Temission_processor), pointer :: processor
+    integer :: nsteps
+    character(len=*), parameter :: sub_name = 'begin_exact_model_tape'
+
+    mass => fu_concMM_ptr(model%cloud)
+    emission => fu_emisMM_ptr(model%cloud)
+    dyn = model%rules%dynamicsRules
+    chem = model%rules%chemicalRules
+    processor => fu_emission_processor_ptr(model%cloud)
+
+    if (smpi_global_tasks /= 1 .or. dyn%simulation_type /= eulerian_flag .or. &
+        & dyn%advMethod_Eulerian /= adv_euler_Galperin_v5 .or. dyn%advection_variant /= advect_tri .or. &
+        & dyn%ifMolecDiff .or. .not. dyn%ifSubgridDiff .or. dyn%cloud_metric /= cloud_metric_geometry_flag) then
+      call set_error('Exact V5 requires single-task Eulerian triangle-slab transport with geometric metric', sub_name)
+      return
+    endif
+    if (mass%nSpecies /= 1 .or. mass%nSrc /= 1 .or. emission%nSpecies /= 1 .or. emission%nSrc /= 1) then
+      call set_error('Exact V5 requires one transport and emission species and one source', sub_name)
+      return
+    endif
+    if (fu_name(fu_material(mass%species(1))) /= 'POLLEN_BIRCH' .or. &
+        & fu_name(fu_material(emission%species(1))) /= 'POLLEN_BIRCH') then
+      call set_error('Exact V5 is implemented for POLLEN_BIRCH', sub_name)
+      return
+    endif
+    if (model%rules%darules%method /= flag_4dvar .or. &
+        & model%rules%darules%controlVariable /= DA_EMISSION_CORRECTION .or. &
+        & model%rules%darules%use_log_cloud .or. model%rules%darules%use_log_obs .or. &
+        & model%rules%darules%allow_negative) then
+      call set_error('Exact V5 requires an emission-only 4D-Var with nonnegative physical state', sub_name)
+      return
+    endif
+    if (.not. associated(processor)) then
+      call set_error('Missing exact V5 emission processor', sub_name)
+      return
+    endif
+    if (fu_type(processor) /= processor_scaling_flag) then
+      call set_error('Invalid exact V5 emission processor', sub_name)
+      return
+    endif
+    if (chem%nAerosolDynamics /= 0 .or. chem%nTransformations > 1 .or. &
+        & chem%ifOnesAdjust .or. associated(chem%ChemRunSetup%mapVolume2NumberCnc)) then
+      call set_error('Exact V5 does not support active chemical or aerosol dynamics', sub_name)
+      return
+    endif
+    if (chem%nTransformations == 1) then
+      if (chem%iTransformTypes(1) /= transformation_pollen .or. &
+          & .not. fu_pollen_chemistry_inactive(chem%rulesPollen)) then
+        call set_error('Exact V5 requires inactive pollen chemistry', sub_name)
+        return
+      endif
+    endif
+    if (chem%rulesDeposition%DryDepType /= DryD_KS2011_TF .or. &
+        & chem%rulesDeposition%scavengingType /= scav2018) then
+      call set_error('Exact V5 requires KS2011_TF and 2018_SCAVENGING', sub_name)
+      return
+    endif
+    if (.not. model%obs_ptr%in_situ_node_mode .or. model%obs_ptr%nInSituObsID(1) == 0 .or. &
+        & sum(model%obs_ptr%nVerticalObsID) + sum(model%obs_ptr%nDoseRateObsID) + &
+        & sum(model%obs_ptr%nEruptionObsID) /= 0) then
+      call set_error('Exact V5 requires node-based in-situ observations', sub_name)
+      return
+    endif
+    if (model%rules%timestep <= zero_interval) then
+      call set_error('Exact V5 requires positive timestep', sub_name)
+      return
+    endif
+    nsteps = nint(fu_sec8(model%rules%darules%assim_window) / fu_sec8(model%rules%timestep))
+    if (nsteps < 1 .or. model%rules%timestep*nsteps /= model%rules%darules%assim_window) then
+      call set_error('Exact V5 requires an integral number of steps in the assimilation window', sub_name)
+      return
+    endif
+
+    ! Cost-only trials may supersede a trajectory before a gradient is requested.
+    if (v5_tape_active) call v5_tape_close()
+    call v5_tape_begin(mass%nx, mass%ny, mass%n3d, nsteps)
+  end subroutine begin_exact_model_tape
+
+  subroutine exact_model_gradient(model, gradient)
+    type(model_container), intent(inout) :: model
+    type(da_control), intent(inout) :: gradient
+    type(Tmass_map), pointer :: mass
+    real, pointer :: physical_gradient(:)
+    real(r8k), allocatable :: bar(:,:,:,:), emission_gradient(:,:)
+    type(silja_time) :: node
+    type(silja_interval) :: dt
+    integer :: nsteps, k, iobs, ix, iy, iz
+    real(r8k) :: m0, m1, raw_e, raw_pz, bar_p(3), bar_m
+    character(len=*), parameter :: sub_name = 'exact_model_gradient'
+
+    mass => fu_concMM_ptr(model%cloud)
+    dt = model%rules%timestep
+    nsteps = nint(fu_sec8(model%rules%darules%assim_window) / fu_sec8(dt))
+    physical_gradient => fu_emission_ptr(gradient)
+    if (fu_n_emission(gradient) /= mass%nx*mass%ny .or. .not. v5_tape_active) then
+      call set_error('Exact V5 gradient requires the completed current trajectory', sub_name)
+      call v5_tape_close()
+      return
+    endif
+    allocate(bar(4,mass%n3d,mass%nx,mass%ny), emission_gradient(mass%nx,mass%ny))
+    bar = 0._r8k
+    emission_gradient = 0._r8k
+    do k = nsteps, 1, -1
+      call v5_tape_read_step(k)
+      if (error) exit
+      node = model%rules%darules%da_begin + dt*k
+      do iobs = 1, model%obs_ptr%nInSituObsID(1)
+        call inject_in_situ_mass_gradient(model%obs_ptr%observationsInSitu(iobs), node, dt, bar(1,:,:,:))
+      enddo
+      if (error) exit
+
+      ! Reverse the actual forward composition. The vertical VJP returns raw
+      ! moment adjoints when the horizontal stage preceded it. The horizontal
+      ! VJP includes the final raw-moment-to-centre conversion when it was last.
+      call exact_wet_adjoint(bar(1,:,:,:), v5_wet)
+      if (v5_x_first) then
+        call adv_diffusion_vertical_v5_vjp(bar, .true.)
+        if (error) exit
+        call adv_euler_Galp_xy_v5_vjp(bar, fu_sec(dt), .false., .false., .true.)
+      else
+        call adv_euler_Galp_xy_v5_vjp(bar, fu_sec(dt), .false., .false., .false.)
+        if (error) exit
+        call adv_diffusion_vertical_v5_vjp(bar, .false.)
+      endif
+      if (error) exit
+
+      !$OMP PARALLEL DO collapse(2) default(shared) private(ix,iy,iz,m0,m1,raw_e,raw_pz,bar_p,bar_m)
+      do iy = 1, mass%ny
+        do ix = 1, mass%nx
+          do iz = 1, mass%n3d
+            raw_e = v5_source(5,iz,ix,iy)
+            if (raw_e == 0._r8k) cycle
+            raw_pz = v5_source(6,iz,ix,iy)
+            m0 = v5_source(1,iz,ix,iy)
+            m1 = v5_source(7,iz,ix,iy)
+            if (m1 == 0._r8k) then
+              ! No source was injected. The later clipping chain rule handles
+              ! negative controls; at zero mass the finite mass-side derivative
+              ! remains valid, while the undefined centre has zero derivative.
+              emission_gradient(ix,iy) = emission_gradient(ix,iy) + raw_e*bar(1,iz,ix,iy)
+              cycle
+            endif
+            bar_p = bar(2:4,iz,ix,iy) / m1
+            bar_m = bar(1,iz,ix,iy) - dot_product(bar_p, real(v5_source(8:10,iz,ix,iy),r8k))
+            emission_gradient(ix,iy) = emission_gradient(ix,iy) + raw_e*bar_m + raw_pz*bar_p(3)
+            bar(1,iz,ix,iy) = bar_m + dot_product(bar_p, real(v5_source(2:4,iz,ix,iy),r8k))
+            bar(2:4,iz,ix,iy) = m0*bar_p
+          enddo
+        enddo
+      enddo
+      !$OMP END PARALLEL DO
+      if (.not. all(finite_real8(bar))) then
+        call set_error('Nonfinite exact V5 state gradient', sub_name)
+        exit
+      endif
+    enddo
+    if (.not. error) then
+      ! The first node is part of H, but its derivative is only with respect
+      ! to the fixed initial state. All source gradients have been accumulated.
+      do iobs = 1, model%obs_ptr%nInSituObsID(1)
+        call inject_in_situ_mass_gradient(model%obs_ptr%observationsInSitu(iobs), &
+             & model%rules%darules%da_begin, dt, bar(1,:,:,:))
+      enddo
+      if (.not. all(finite_real8(emission_gradient))) then
+        call set_error('Nonfinite exact V5 emission gradient', sub_name)
+      endif
+      if (.not. error) then
+        physical_gradient = reshape(real(emission_gradient),shape(physical_gradient))
+        call msg('Exact V5 adjoint steps completed:', nsteps)
+      endif
+    endif
+    call v5_tape_close()
+  end subroutine exact_model_gradient
 
   
   !***********************************************************************************

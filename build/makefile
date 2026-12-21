@@ -189,7 +189,7 @@ distr : config
 	mkdir -p $(DISTRO) && cd $(DISTRO) && mkdir -p source bin build obj ini kpp
 	cp -vp makefile makefile.model config.pl last.revision library.objects options.*[!~] $(DISTRO)/build
 	touch $(DISTRO)/build/check_revision
-	cp -vp ../source/Makefile ../source/*.f90 $(DISTRO)/source
+	cp -vp ../source/Makefile ../source/*.f90 ../source/*.inc $(DISTRO)/source
 	cp -vrp ../ini/*  $(DISTRO)/ini
 	cp -vrp ../kpp/*  $(DISTRO)/kpp
 	cd  $(DISTRO)/kpp && 	make distclean

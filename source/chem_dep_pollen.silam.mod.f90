@@ -20,6 +20,7 @@ MODULE chem_dep_pollen
   public registerSpeciesPollen
   public pollen_proc_input_needs
   public transform_pollen
+  public fu_pollen_chemistry_inactive
   public set_chem_rules_pollen
   public fu_lifetime
   public fu_if_specific_deposition
@@ -454,6 +455,13 @@ MODULE chem_dep_pollen
     end do
 
   end subroutine transform_pollen
+
+  logical function fu_pollen_chemistry_inactive(rules) result(inactive)
+    type(Tchem_rules_pollen), intent(in) :: rules
+    inactive = .true.
+    if (.not. rules%defined == silja_true) return
+    inactive = .not. (rules%ifPotChange .or. rules%ifBreak .or. rules%ifRHbreak .or. rules%ifChemBreak)
+  end function fu_pollen_chemistry_inactive
 
 
 

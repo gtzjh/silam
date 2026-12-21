@@ -151,6 +151,8 @@ module da_common
      logical :: ifRandomise
      logical :: defined = .false.
     
+     logical :: exact_v5_adjoint = .false.
+     logical :: exact_v5_trace = .false.
      logical :: use_log_cloud = .false.
      logical :: use_log_obs = .false.
      real :: observation_stdev = -1.0
@@ -1572,6 +1574,34 @@ module da_common
     end select
 
     rules%allow_negative = rules%method == flag_3dvar
+
+    select case(fu_str_u_case(fu_content(nlptr, 'exact_v5_adjoint')))
+    case ('YES')
+      rules%exact_v5_adjoint = .true.
+      if (rules%method /= flag_4dvar .and. rules%method /= flag_4dvar_seq) then
+        call set_error('exact_v5_adjoint requires 4D or 4D_SEQ', sub_name)
+        return
+      endif
+    case ('NO', '')
+      rules%exact_v5_adjoint = .false.
+    case default
+      call set_error('exact_v5_adjoint must be YES or NO', sub_name)
+      return
+    end select
+
+    select case(fu_str_u_case(fu_content(nlptr, 'exact_v5_trace')))
+    case ('YES')
+      rules%exact_v5_trace = rules%exact_v5_adjoint
+      if (.not. rules%exact_v5_trace) then
+        call set_error('exact_v5_trace requires exact_v5_adjoint', sub_name)
+        return
+      endif
+    case ('NO', '')
+      rules%exact_v5_trace = .false.
+    case default
+      call set_error('exact_v5_trace must be YES or NO', sub_name)
+      return
+    end select
 
     ! Parse parameters without any analysis
     nl_content = fu_content(nlptr, 'assimilation_window')

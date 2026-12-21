@@ -260,6 +260,11 @@ contains
      
       assimilations_total = assimilations_total + 1
       if(error) then
+        if (darules%exact_v5_adjoint) then
+          call v5_tape_close()
+          call msg('Exact V5 assimilation failed; stopping without background fallback')
+          return
+        endif
         assimilations_failed = assimilations_failed + 1
         call msg('assimilate returned with error, fallback to background'// &
                & " failed "//trim(fu_str(assimilations_failed))// &

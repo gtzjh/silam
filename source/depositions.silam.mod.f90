@@ -65,7 +65,9 @@ module depositions
   private DERIV
   private DERIV2
   private fu_Psi
-  private fu_vdplus_rough
+  public fu_vdplus_rough ! also used by the native dry-deposition derivative check
+  private fu_Psi_derivative
+  private smooth_layer_integrand_derivative
 
   ! max_scav_rate_depends on one of these
   integer, public, parameter :: horiz_wind = 7001
@@ -1211,7 +1213,7 @@ CONTAINS
 
   real function  fu_get_vd(zref,  speciesTransport, &  ! Reference height, what to deposit
                          & indexMeteo, weight_past, &  ! position in space and time
-                         & Rs, deptype, timeSign, invVd2m)     ! surface resistance
+                         & Rs, deptype, timeSign, invVd2m, dvd_dzref) ! surface resistance
     !
     ! Returns the deposition velocity for given species and given height
     ! with new KS2011 deposition scheme plus thermpohoresis.
@@ -1235,7 +1237,11 @@ CONTAINS
     integer, intent(in) :: timeSign                     ! 1 for forward, -1 for backward
     real, intent(inout) :: invVd2m                            ! resistance from zref to 2m
 
+    ! Optional height derivative for the discrete KS2011/KS2011_TF adjoint.
+    real(r8k), optional, intent(out) :: dvd_dzref
+
     ! Local variables
+    real(r8k) :: dvd_smooth
     real :: fLambda, fCun, fWetDiam, fSc, fRoughfr, fStickRatio, fKin_visc, fDyn_visc, fDiffusivity, &
           & fSetlVelocity, fTau, fHumidity, invL, u_star, mol_diff, fZ0, fTemperature, &
           & fVTFplus, fSensHeatVelplus, vsplusCorrTF, Cp_ro, fTmp, R2m, V, fIvd
@@ -1255,6 +1261,15 @@ CONTAINS
 
     vdsmooth = 0.
     vdrough = 0.
+    dvd_smooth = 0._r8k
+    if (present(dvd_dzref)) then
+      dvd_dzref = 0._r8k
+      if (deptype /= DryD_KS2011 .and. deptype /= DryD_KS2011_TF .and. deptype /= DryD_Vd_Zero) then
+        call set_error("Unsupported deposition height derivative", "fu_get_vd")
+        fu_get_vd = 0.
+        return
+      endif
+    endif
     ! Meteo
     fDyn_visc = fu_dynamic_viscosity(pMetTempr2m(indexMeteo))
     fKin_visc = fDyn_visc * pMetSrfPressure(indexMeteo) / &
@@ -1347,8 +1362,10 @@ CONTAINS
         if (fRoughfr < 1.) then ! smooth fraction exist
           fTmp = fKin_visc/u_star ! z0smooth
           vdsmooth = (1. - fRoughfr) * u_star * fu_vdplus_smooth(tauplus, fSc, vsplus + vsplusCorrTF, &
-                                                               & rplus, Rsplus, invL*fTmp , zref/fTmp)
+                                                               & rplus, Rsplus, invL*fTmp , zref/fTmp, dvd_dzref)
+          if (present(dvd_dzref)) dvd_smooth = (1.-fRoughfr)*u_star/fTmp*dvd_dzref
           if (.not. (vdsmooth .ge. 0.)) then
+            dvd_smooth = 0._r8k
             if (zref < fTmp) then
               ! Could be just too-low center of masses
               vdsmooth =  (1. - fRoughfr) * u_star ! whatever
@@ -1378,8 +1395,17 @@ CONTAINS
                                           ! surfaces
            dpa = 2.*rplus/Re
            vdrough = fRoughfr * u_star * &
-                fu_vdplus_rough(St, fSc, vsplus + vsplusCorrTF, dpa, Rsplus, Re, invL*fZ0 , max(zref/fZ0, 1.))
+                fu_vdplus_rough(St, fSc, vsplus + vsplusCorrTF, dpa, Rsplus, Re, invL*fZ0 , &
+                & max(zref/fZ0, 1.), dvd_dzref)
+            if (present(dvd_dzref)) then
+              if (zref/fZ0 > 1.) then
+                dvd_dzref = fRoughfr*u_star/fZ0*dvd_dzref
+              else
+                dvd_dzref = 0._r8k
+              endif
+            endif
             if (.not. (vdrough .ge. 0.)) then
+                  if (present(dvd_dzref)) dvd_dzref = 0._r8k
                   call msg("**DEPO** Bad vdrough in fu_get_vd! vdrough,fz0:", vdrough, fZ0)
                   call msg('fRoughfr, u_star:',fRoughfr, u_star)
                   call msg('St, fSc',St, fSc)
@@ -1389,6 +1415,13 @@ CONTAINS
                   call msg('fZ0 , zref',fZ0 , zref)
                   vdrough = 0. ! FIXME Should never happen
             endif
+        endif
+        if (present(dvd_dzref)) then
+          if (fRoughfr > 0.) then
+            dvd_dzref = dvd_smooth + dvd_dzref
+          else
+            dvd_dzref = dvd_smooth
+          endif
         endif
         fu_get_vd = vdsmooth + vdrough
         fwdOnly = .false.
@@ -2761,9 +2794,12 @@ end function fu_settling_vel
 
   !************************************************************************************
 
+  ! Discrete transpose of the recorded Eulerian wet-deposition column.
+#include "exact_wet.inc"
+
   subroutine scavenge_column(mapConc, mapWetDep, arGarbage, tla_column, timestep_sec, &
                         & rulesDeposition, arLowMassThreshold, metdat_col, ix, iy, pwc_col, &
-                        & pHorizInterpStruct, pVertInterpStruct, ifHorizInterp, ifVertInterp, met_buf)
+                        & pHorizInterpStruct, pVertInterpStruct, ifHorizInterp, ifVertInterp, met_buf, wet_jac)
 
     type(TMass_map), intent(inout)  :: mapConc, mapWetDep
     real, dimension(:,:), intent(inout)  :: arGarbage
@@ -2778,6 +2814,8 @@ end function fu_settling_vel
     type(TVertInterpStruct), intent(in) :: pVertInterpStruct
     logical, intent(in) :: ifHorizInterp, ifVertInterp
     type(Tfield_buffer), intent(in) :: met_buf
+    ! Optional Jacobian for the single-species/source 2018 Eulerian forward run.
+    real, optional, target, intent(out) :: wet_jac(:,:,:) ! (air/water out, air/water in, level)
 
     ! Local variables
     real :: scav_coef_std, scav_coef,  timestep_sec_abs, fSO2, fS_rest, fMaxScav, precip_rate, &
@@ -2789,6 +2827,7 @@ end function fu_settling_vel
     logical :: not_adjoint
     real :: pwc_above_top, pwc_above_bottom, pwc_column, cwc_column_layer
     real, dimension(:), pointer :: tla_cell !! slice of tla_column
+    real, dimension(:,:), pointer :: wet_layer
     real, dimension(:,:), pointer :: precipContent
     real, dimension(:,:,:), pointer :: precipContent3d
 
@@ -2800,6 +2839,18 @@ end function fu_settling_vel
     real, dimension(mapConc%n3D) :: cwc_col
     type (Train_in_cell), dimension(mapConc%n3D) :: r1d
 
+    if (present(wet_jac)) then
+      if (timestep_sec <= 0. .or. mapConc%nSpecies /= 1 .or. mapConc%nSrc /= 1 .or. &
+          any(shape(wet_jac) /= (/2, 2, mapConc%n3D/)) .or. indSO2 > 0 .or. &
+          (rulesDeposition%scavengingType /= scav2018 .and. rulesDeposition%scavengingType /= scavNoScav)) then
+        call set_error('Unsupported wet deposition trajectory configuration', sub_name)
+        return
+      endif
+      ! Dry columns, invalid columns, rainy-level skips and skipped species preserve both masses.
+      wet_jac = 0.
+      wet_jac(1,1,:) = 1.
+      wet_jac(2,2,:) = 1.
+    endif
     if (rulesDeposition%scavengingType == scavNoScav) return
 
     num_levs = mapConc%n3D
@@ -3058,9 +3109,11 @@ end function fu_settling_vel
 
         precipContent(1:mapConc%nSpecies, 1:mapConc%nSrc) = 0. !Reset
         tla_cell => null() !!will be reset below if needed
+        wet_layer => null()
         do iLev = num_levs,1,-1
           if (.not. r1d(iLev)%ifRainyCell) cycle  ! no rain at this level
           if (associated(TLA_column)) tla_cell => TLA_column(:,iLev)
+          if (present(wet_jac)) wet_layer => wet_jac(:,:,iLev)
 
           call scavenge_puff_2011(mapConc%arM(:,:,iLev,ix,iy), &    ! stuff in the air
                & precipContent(:,:), & ! stuff in precipitation
@@ -3071,7 +3124,7 @@ end function fu_settling_vel
                & mapConc%nSrc,&
                & timestep_sec,&
                & rulesDeposition, &
-               & r1d(iLev), r1d(iLev)%cell_volume, r1d(iLev)%cell_zsize)
+               & r1d(iLev), r1d(iLev)%cell_volume, r1d(iLev)%cell_zsize, wet_jac=wet_layer)
         end do
         mapWetDep%arM(1:mapConc%nSpecies,1:mapConc%nSrc,1,ix,iy) = &
              & mapWetDep%arM(1:mapConc%nSpecies,1:mapConc%nSrc,1,ix,iy) + &
@@ -3201,7 +3254,7 @@ end function fu_settling_vel
                               & timestep_sec,&
                               & rulesDeposition, &
                               & r, cell_volume, cell_zsize, &  ! volume and zsize differ in Lagrange environ
-                              & coefs)  ! internal coefficients, if requested
+                              & coefs, wet_jac)  ! internal coefficients, if requested
     !
     ! Scavenges stuff from a puff into precipitation
     ! caller has to handle the stuff from mass_in_water.
@@ -3219,6 +3272,7 @@ end function fu_settling_vel
     integer , intent (in) :: Nspecies, Nsources
     real, intent(in) :: timestep_sec, cell_volume, cell_zsize
     type(Tscav_coefs), intent(out), optional :: coefs  ! if need to store internal values
+    real, intent(inout), optional :: wet_jac(2,2)  ! identity on entry, changed only by active forward branches
 
     ! Local variables
     integer :: iSpTr,iSrc ! indices for mass_in_air, precipContent,  arLowMassThreshold, arGarbage
@@ -3526,6 +3580,13 @@ end function fu_settling_vel
 
         !
         ! Deposit!!!
+        ! Record the derivative of the actual air-to-water transfer, including re-release from rain.
+        if (present(wet_jac)) then
+          wet_jac(2,1) = r%fCloudCover * scav_coef_tau
+          wet_jac(1,1) = 1. - wet_jac(2,1)
+          wet_jac(1,2) = A * scav_coef_tau
+          wet_jac(2,2) = 1. - wet_jac(1,2)
+        endif
 
         mass_in_air(iSpTr,iSrc) =  mass_in_air(iSpTr,iSrc) - scav_amt
         mass_in_water(iSpTr,iSrc) =  mass_in_water(iSpTr,iSrc) + scav_amt
@@ -3542,10 +3603,12 @@ end function fu_settling_vel
           if( (mass_in_water(iSpTr,iSrc) < 0.) .and. &
                                     & (mass_in_water(iSpTr,iSrc) >  -1e-4*abs(scav_amt)) ) then
             mass_in_water(iSpTr,iSrc) = 0.
+            if (present(wet_jac)) wet_jac(2,:) = 0.
             mass_in_air(iSpTr,iSrc) = mass_in_air(iSpTr,iSrc) + mass_in_water(iSpTr,iSrc)
           elseif (  (mass_in_air(iSpTr,iSrc) < 0.) .and. &
                                      & (mass_in_air(iSpTr,iSrc) > -1e-4*abs(scav_amt))) then
             mass_in_air(iSpTr,iSrc) = 0.
+            if (present(wet_jac)) wet_jac(1,:) = 0.
             mass_in_water(iSpTr,iSrc) = mass_in_air(iSpTr,iSrc) + mass_in_water(iSpTr,iSrc)
           else ! too bad...
             call set_error("**Scav forward**  Wrong mass scavenged..", sub_name)
@@ -4725,9 +4788,10 @@ end function fu_settling_vel
   !***************************************************************************
 
 
-  real function fu_vdplus_smooth(taup,Sc,vsplus,rplus, Rsplus, MOplus, Zpmax)
+  real function fu_vdplus_smooth(taup,Sc,vsplus,rplus, Rsplus, MOplus, Zpmax, dvd_dzp)
     implicit none
     real, INTENT(IN) :: taup ,Sc ,vsplus ,rplus ,Rsplus, MOplus, Zpmax
+    real(r8k), optional, intent(out) :: dvd_dzp
     ! Copyleft Rostislav Kouznetsov, FMI (firstname.lastname@fmi.fi)
     ! See: Kouznetsov, R., and M. Sofiev (2012), A methodology for evaluation of vertical dispersion and dry deposition
     ! of atmospheric aerosols, J. Geophys. Res., 117, D01202, doi:10.1029/2011JD016366.
@@ -4763,6 +4827,7 @@ end function fu_settling_vel
     real, parameter :: taultf = 5. ! Lagrangian time in turbophoretic layer
     real :: V, R, R1, S,fTmp, fTmp1, fIvd, x ! Velocity, resistance, Sc**0.33333
     real :: Il, It, Nutp                ! integrals (functions)
+    real(r8k) :: dIvd, dR, dZtf2, midpoint, integral_sum
 
     Nutp(x)=.4*x*x*x/(x*x+200)
     ! integrals
@@ -4772,6 +4837,10 @@ end function fu_settling_vel
 
     ! \int (x^2+200)/(0.4*x^3) dx
     It(x) = 2.5*log(x) - 100./(x*x)
+
+    dIvd = 0._r8k
+    dZtf2 = 0._r8k
+    if (present(dvd_dzp)) dvd_dzp = 0._r8k
 
 !	Laminar+buffer
     S=Sc**0.3333
@@ -4786,6 +4855,7 @@ end function fu_settling_vel
       if (Zl .gt. Zpmax) then ! Whole layer is diffusive
                                         !should never happen normally
         fu_vdplus_smooth=1./(Rsplus + (Zpmax)*Sc)
+        if (present(dvd_dzp)) dvd_dzp = -real(Sc,r8k)*real(fu_vdplus_smooth,r8k)**2
         return
       endif
       !solving equation nu_t(Zl) = 0.4*Zl^3/(Zl^2+200) = 1/Sc
@@ -4808,6 +4878,11 @@ end function fu_settling_vel
       fTmp =  It(Zpmax) - It(Zl+fTmp1) + 2.5*fu_Psi(Zpmax*MOplus) !R_a
       fIvd = fIvd + 0.5*(fTmp+abs(fTmp)) ! no negative R_a allowed
       fu_vdplus_smooth=1./fIvd
+      if (present(dvd_dzp) .and. fTmp > 0.) then
+        dIvd = 2.5_r8k/Zpmax + 200._r8k/real(Zpmax,r8k)**3 + &
+             & 2.5_r8k*fu_Psi_derivative(Zpmax*MOplus)*MOplus
+        dvd_dzp = -dIvd*real(fu_vdplus_smooth,r8k)**2
+      endif
       return
     endif
 
@@ -4864,6 +4939,7 @@ end function fu_settling_vel
     Ztf2 = 2*taup
     if (Ztf2 .gt. Zpmax) then !shold not really happen, just in case
       Ztf2=Zpmax
+      dZtf2 = 1._r8k
     endif
 
 !        if (1 .eq. 0) then
@@ -4875,6 +4951,16 @@ end function fu_settling_vel
                        4. * (1 +taup/(0.25*(Ztf+Ztf2))) / Nutp((0.5*(Ztf+Ztf2)))+&
                             (1 + taup/(0.5*Ztf2))       / Nutp(Ztf2) &
                             ) * (Ztf2 - Ztf)
+      if (present(dvd_dzp)) then
+        ! Upper endpoint of the Simpson approximation to the Lagrangian layer.
+        midpoint = real(0.5*(Ztf+Ztf2),r8k)
+        integral_sum = real((1 + taup/(0.5*Ztf))/Nutp(Ztf) + &
+             & 4.*(1 + taup/(0.25*(Ztf+Ztf2)))/Nutp(real(midpoint)) + &
+             & (1 + taup/(0.5*Ztf2))/Nutp(Ztf2),r8k)
+        dR = dZtf2*real(0.16667,r8k)*(integral_sum + real(Ztf2-Ztf,r8k)* &
+             & (2._r8k*smooth_layer_integrand_derivative(midpoint,taup) + &
+             & smooth_layer_integrand_derivative(real(Ztf2,r8k),taup)))
+      endif
       fTmp = V*R
       if (abs(fTmp) .gt. 0.001) then
         if (fTmp < -20) then
@@ -4884,12 +4970,15 @@ end function fu_settling_vel
           return
         endif
         fTmp = exp(-fTmp)
+        if (present(dvd_dzp)) dIvd = fTmp*dIvd + (1._r8k-real(V,r8k)*fIvd)*fTmp*dR
         fIvd = fIvd*fTmp +  (1-fTmp)/V
       else
+        if (present(dvd_dzp)) dIvd = dIvd + dR
         fIvd = fIvd + R
       endif
     else
       Ztf2 = Ztf
+      dZtf2 = 0._r8k
     endif
     if (fIvd /= fIvd) then
       call msg('taup,Sc',taup,Sc)
@@ -4903,6 +4992,12 @@ end function fu_settling_vel
     R = It(Zpmax) - It(Ztf2) + 2.5*fu_Psi(Zpmax*MOplus)
                                 ! Stability correction applied to
                                 ! the upper limit of integration
+    if (present(dvd_dzp)) then
+      dR = 0._r8k
+      if (R > 0.) dR = 2.5_r8k/Zpmax + 200._r8k/real(Zpmax,r8k)**3 - &
+           & dZtf2*(2.5_r8k/Ztf2 + 200._r8k/real(Ztf2,r8k)**3) + &
+           & 2.5_r8k*fu_Psi_derivative(Zpmax*MOplus)*MOplus
+    endif
     R = 0.5* (R + abs(R)) ! Could happen to be negative
                               ! in very unstable case
     fTmp = vsplus*R
@@ -4918,12 +5013,15 @@ end function fu_settling_vel
 !        call msg_warning('large fIvd','fu_vdplus_smooth')
 !      endif
       fTmp = exp(-fTmp)
+      if (present(dvd_dzp)) dIvd = fTmp*dIvd + (1._r8k-real(vsplus,r8k)*fIvd)*fTmp*dR
       fIvd = fIvd*fTmp +  (1-fTmp)/vsplus
     else
+      if (present(dvd_dzp)) dIvd = dIvd + dR
       fIvd = fIvd + R
     endif
 
     fu_vdplus_smooth=1./fIvd
+    if (present(dvd_dzp)) dvd_dzp = -dIvd*real(fu_vdplus_smooth,r8k)**2
     if (fIvd /= fIvd) then
       call msg('taup,Sc',taup,Sc)
       call msg('vsplus,rplus',vsplus,rplus)
@@ -5102,12 +5200,40 @@ end function fu_settling_vel
     return
   end  function fu_Psi
 
+
+  ! Derivative of the actual stability correction used above.
+  real(r8k) function fu_Psi_derivative(zL) result(dPsi)
+    real, intent(in) :: zL
+    real(r8k) :: u34
+    if (zL >= 0.) then
+      dPsi = real(2.35,r8k)*2._r8k
+    else
+      u34 = real(-zL,r8k)**0.75_r8k
+      dPsi = 4._r8k*(1._r8k + real(2.65,r8k)*0.25_r8k*u34) / &
+           & (1._r8k + real(2.65,r8k)*u34)**2
+    endif
+  end function fu_Psi_derivative
+
+
+  ! Height derivative of (1 + 2*taup/z) / Nutp(z), the integrand in
+  ! the smooth-surface Lagrangian-layer Simpson quadrature.
+  real(r8k) function smooth_layer_integrand_derivative(z,taup) result(derivative)
+    real(r8k), intent(in) :: z
+    real, intent(in) :: taup
+    real(r8k) :: inv_Nutp, d_inv_Nutp, t
+    t = real(taup,r8k)
+    inv_Nutp = (z*z + 200._r8k)/(real(0.4,r8k)*z**3)
+    d_inv_Nutp = -(1._r8k/z**2 + 600._r8k/z**4)/real(0.4,r8k)
+    derivative = (1._r8k+2._r8k*t/z)*d_inv_Nutp - 2._r8k*t/z**2*inv_Nutp
+  end function smooth_layer_integrand_derivative
+
 !************************************************************************************
 
 
-  real function fu_vdplus_rough(St,Sc,vsplus,dpa, Rsplus, Restar, MOplus, Zz0)
+  real function fu_vdplus_rough(St,Sc,vsplus,dpa, Rsplus, Restar, MOplus, Zz0, dvd_dzz0)
         implicit none
         real, INTENT(IN) :: St,Sc,vsplus,dpa, Rsplus, Restar, MOplus, Zz0
+        real(r8k), optional, intent(out) :: dvd_dzz0
 !       Stokes number       St = 2 \tau_p u* / a
 !       Schmidt number     Sc   = \nu / D
 !       settling velocity  vsplus = v_s / u_*; usually v_s = g * \tau_p
@@ -5122,10 +5248,14 @@ end function fu_settling_vel
 
         real :: Vdif, Vint, Vimp, Impar, etaimp
         real ::  Re12,  Ra, fIvd, fTmp !
+        real(r8k) :: dRa, dIvd
 
         real, parameter :: Stcr=0.15 ! critical stokes number
         real, parameter :: Utus=3.0 ! U_{top}/u_*
 
+        dRa = 0._r8k
+        dIvd = 0._r8k
+        if (present(dvd_dzz0)) dvd_dzz0 = 0._r8k
         Re12 = sqrt(Restar)
 
         Vdif = 1. / (Rsplus + 0.5*Re12 * Sc**.6666667)
@@ -5147,6 +5277,8 @@ end function fu_settling_vel
 
         Ra  = 2.5 * (log(Zz0) + fu_Psi(Zz0*MOplus)) ! no stability correction
                                                       ! for lower limit
+        if (present(dvd_dzz0) .and. Ra > 0.) &
+             & dRa = 2.5_r8k*(1._r8k/Zz0 + fu_Psi_derivative(Zz0*MOplus)*MOplus)
         Ra = 0.5*(Ra+abs(Ra))                   ! Could become negative in
                                                 !unstable
         fTmp = vsplus*Ra
@@ -5169,12 +5301,15 @@ end function fu_settling_vel
           else
 !            print *, 'vsplus, Ra, fTmp, fIvd', vsplus, Ra, fTmp, fIvd
             fTmp = exp(-fTmp)
+            if (present(dvd_dzz0)) dIvd = (1._r8k-real(vsplus,r8k)*fIvd)*fTmp*dRa
             fIvd = fIvd*fTmp +  (1-fTmp)/vsplus
           endif
         else
+          if (present(dvd_dzz0)) dIvd = dRa
           fIvd = fIvd + Ra
         endif
         fu_vdplus_rough = 1./fIvd
+        if (present(dvd_dzz0)) dvd_dzz0 = -dIvd*real(fu_vdplus_rough,r8k)**2
         return
   end function fu_vdplus_rough
 

@@ -9,6 +9,8 @@ module dispersion_supplementary
   use io_server
   use da_common
   use depositions
+  use exact_v5_tape
+  use advection_eulerian, only: set_v5_forward_order
   use ini_boundary_conditions
 !  use source_apportionment
   use perturbations
@@ -104,7 +106,8 @@ contains
     type(Tmass_map), pointer :: pOptDepth, pTranspMass, pTranspXm,  pTranspYm,  pTranspZm
     type(silja_time) :: reftime, observation_end
     type(silja_interval) :: periodTmp
-    logical :: station_nodes, observe_step
+    logical :: station_nodes, observe_step, record_exact_step
+    integer :: exact_steps, trace_steps
     logical, allocatable :: threshold_grid_valid(:,:), threshold_column_valid(:,:,:)
     type(silam_species), dimension(:), pointer :: pSpecies
     integer, save :: call_counter = 0
@@ -156,6 +159,22 @@ contains
     station_nodes = obs_ptrs%in_situ_node_mode .and. sum(obs_ptrs%nInSituObsID) > 0
     observation_end = simrules%startTime + simrules%periodToCompute
     if (obs_ptrs%in_situ_node_mode) observation_end = simrules%darules%da_begin + simrules%darules%assim_window
+    if (simrules%darules%exact_v5_adjoint .and. fu_interval_positive(simrules%timestep)) then
+      call set_v5_forward_order(nint(fu_sec8(simrules%startTime-fu_start_time(wdr)) / fu_sec8(simrules%timestep)))
+    endif
+    exact_steps = 0
+    trace_steps = 0
+    if (simrules%darules%exact_v5_trace .and. simrules%startTime == simrules%darules%da_begin) then
+      trace_steps = nint(fu_sec8(simrules%darules%assim_window)/fu_sec8(simrules%timestep))
+    endif
+    if (v5_tape_active) then
+      exact_steps = nint(fu_sec8(simrules%darules%assim_window) / fu_sec8(simrules%timestep))
+      if (simrules%startTime /= simrules%darules%da_begin .or. simrules%if_invert_substeps .or. &
+          & num_steps < exact_steps .or. .not. simrules%ifRunDispersion) then
+        call set_error('Invalid forward window for the exact V5 trajectory', sub_name)
+        return
+      endif
+    endif
 
     !
     ! Write new progress file
@@ -181,6 +200,11 @@ contains
       CALL SYSTEM_CLOCK(time_counters(1))  !! Reset time counters
 
       now = simrules%startTime + simRules%timestep * (step_count - 1)
+      record_exact_step = step_count <= exact_steps
+      if (record_exact_step) then
+        call v5_tape_begin_step(step_count)
+        if (error) return
+      endif
 
 
 
@@ -614,6 +638,11 @@ contains
 
           !   call msg_warning('Skip emission')
           CALL SYSTEM_CLOCK(time_counters(24))  !! Count time
+          if (record_exact_step) then
+            if (error) return
+            call v5_tape_mark_stage(v5_stage_source)
+            if (error) return
+          endif
           if(fu_if_dump_emission_flux(em_source) .and. simrules%if_make_output) then
             !
             ! Each time the emission mass map is filled-in, we check whether it should be dumped
@@ -711,6 +740,19 @@ contains
                                      & wdr, &
                                      & simRules%chemicalRules, simRules%dynamicsRules)
 
+        if (record_exact_step) then
+          if (error) return
+          if (v5_x_first) then
+            call v5_tape_mark_stage(v5_stage_x)
+            call v5_tape_mark_stage(v5_stage_y)
+            call v5_tape_mark_stage(v5_stage_vertical)
+          else
+            call v5_tape_mark_stage(v5_stage_vertical)
+            call v5_tape_mark_stage(v5_stage_y)
+            call v5_tape_mark_stage(v5_stage_x)
+          endif
+          if (error) return
+        endif
         if (debug_level > 0) then
           call msg('')
           call msg('After advection:')
@@ -768,6 +810,18 @@ contains
           endif
 
         if(error) exit loop_over_time
+        if (record_exact_step) then
+          call v5_tape_mark_stage(v5_stage_wet)
+          call v5_tape_end_step(step_count)
+          if (error) return
+        endif
+        if (step_count <= trace_steps) then
+          if (record_exact_step) then
+            call trace_exact_v5_state(cloud, 'record', step_count)
+          elseif (simrules%if_make_output) then
+            call trace_exact_v5_state(cloud, 'replay', step_count)
+          endif
+        endif
         observe_step = obs_ptrs%hasObservations .and. .not. simrules%if_invert_substeps
         if (obs_ptrs%in_situ_node_mode) observe_step = observe_step .and. now < observation_end
         if (observe_step) then
@@ -1026,4 +1080,45 @@ contains
     nbr = abs(simrules%periodToCompute / simrules%timestep) + 1
   end function fu_nbr_of_timesteps
   
+  ! Verification of the entire physical state on taped and output passes.
+  ! Deposition output accumulators are checked separately from the state advanced
+  ! by the integrator, because collection may clear those accumulators.
+  subroutine trace_exact_v5_state(cloud, phase, step)
+    type(silam_pollution_cloud), pointer :: cloud
+    character(len=*), intent(in) :: phase
+    integer, intent(in) :: step
+    integer(kind=8) :: h1, h2
+    character(len=120) :: message
+
+    h1 = int(z'243F6A8885A308D3',8)
+    h2 = int(z'13198A2E03707344',8)
+    call mix_map(fu_concMM_ptr(cloud))
+    call mix_map(fu_advection_moment_X_MM_ptr(cloud))
+    call mix_map(fu_advection_moment_Y_MM_ptr(cloud))
+    call mix_map(fu_advection_moment_Z_MM_ptr(cloud))
+    call mix_map(fu_emisMM_ptr(cloud))
+    call mix_map(fu_emission_moment_X_MM_ptr(cloud))
+    call mix_map(fu_emission_moment_Y_MM_ptr(cloud))
+    call mix_map(fu_emission_moment_Z_MM_ptr(cloud))
+    write(message,'(A,A,A,I0,A,Z16.16,Z16.16)') 'Exact V5 trace ',phase,' ',step,' ',h1,h2
+    call msg(trim(message))
+  contains
+    subroutine mix_map(map)
+      type(Tmass_map), pointer :: map
+      integer :: ix, iy, iz
+      integer(kind=8) :: word
+      do iy = 1, map%ny
+        do ix = 1, map%nx
+          do iz = 1, map%n3d
+            word = iand(int(transfer(map%arm(1,1,iz,ix,iy),0),8), int(z'FFFFFFFF',8))
+            h1 = ieor(ishftc(h1,11),word)
+            h1 = ieor(h1,ishft(h1,-17))
+            h2 = ieor(ishftc(h2,23),ieor(word, h1))
+            h2 = ieor(h2,ishft(h2,-19))
+          enddo
+        enddo
+      enddo
+    end subroutine mix_map
+  end subroutine trace_exact_v5_state
+
 end module dispersion_supplementary

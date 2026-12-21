@@ -20,6 +20,7 @@ MODULE pollution_cloud
   use ini_boundary_conditions
   use chemistry_manager
   use source_apportionment
+  use exact_v5_tape, only: v5_tape_record, v5_source
   use optical_density
   use source_terms_general
   use depositions
@@ -1232,6 +1233,9 @@ CONTAINS
       ! If the emission_processor is defined, it takes over: in forward runs, 
       !
       implicit none
+      type(TchemicalRunSetup), pointer :: chem_setup
+      real :: emission_fraction
+      integer :: ix, iy, iz
       if (fu_interval_positive(timestep)) then
         call reset_map_to_val(cld%mapEmis, 0.0)
         call reset_map_to_val(cld%mapPx_emis, 0.0)
@@ -1248,6 +1252,42 @@ CONTAINS
                                     & cld%interpCoefMeteo2DispHoriz, cld%ifMeteo2DispHorizInterp, &
                                     & cld%interpCoefMeteo2DispVert, cld%ifMeteo2DispVertInterp, &
                                     & tla_traj)
+        if (v5_tape_record) then
+          ! Capture the exact operand of the additive source before scaling.
+          ! Single pollen species maps one-to-one to transport mass.
+          if (fu_type(cld%emission_processor) /= processor_scaling_flag) then
+            call set_error('Exact V5 requires a two-dimensional emission multiplier', 'set_dynamic_emission_da')
+            return
+          endif
+          chem_setup => fu_ChemRunSetup(chemRules)
+          if (chem_setup%refEmis2Transp_mass(1)%nRefSpecies /= 1 .or. &
+              & chem_setup%refEmis2Transp_nbr(1)%nRefSpecies /= 0) then
+            call set_error('Exact V5 requires one-to-one emission species', 'set_dynamic_emission_da')
+            return
+          endif
+          if (chem_setup%refEmis2Transp_mass(1)%indSpeciesTo(1) /= 1) then
+            call set_error('Exact V5 emission species index mismatch', 'set_dynamic_emission_da')
+            return
+          endif
+          if (any(cld%mapPx_emis%arm /= 0.) .or. any(cld%mapPy_emis%arm /= 0.)) then
+            call set_error('Exact V5 pollen source has unsupported horizontal moment', 'set_dynamic_emission_da')
+            return
+          endif
+          emission_fraction = chem_setup%refEmis2Transp_mass(1)%fract(1)
+          v5_source(1,:,:,:) = cld%mapConc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(2,:,:,:) = cld%mapPx_conc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(3,:,:,:) = cld%mapPy_conc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(4,:,:,:) = cld%mapPz_conc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(5,:,:,:) = 0.
+          v5_source(6,:,:,:) = 0.
+          do iy = 1, cld%mapEmis%ny
+            do ix = 1, cld%mapEmis%nx
+              if (.not. cld%mapEmis%ifColumnValid(1,ix,iy)) cycle
+              v5_source(5,:,ix,iy) = cld%mapEmis%arm(1,1,:,ix,iy) * emission_fraction
+              v5_source(6,:,ix,iy) = cld%mapPz_emis%arm(1,1,:,ix,iy) * emission_fraction
+            enddo
+          enddo
+        endif
         if (defined(cld%emission_processor)) then
           
 #ifdef DEBUG
@@ -1270,6 +1310,17 @@ CONTAINS
                                              & cld%mapAerosol, &
                                              & fu_ChemRunSetup(chemRules))
         end if
+        if (v5_tape_record) then
+          ! The scaling processor marks all grid levels valid, but preserve
+          ! the actual injection branch if a future processor leaves one invalid.
+          do iz = 1, cld%mapEmis%n3d
+            if (.not. cld%mapEmis%ifGridValid(iz,1)) v5_source(5:6,iz,:,:) = 0.
+          enddo
+          v5_source(7,:,:,:) = cld%mapConc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(8,:,:,:) = cld%mapPx_conc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(9,:,:,:) = cld%mapPy_conc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+          v5_source(10,:,:,:) = cld%mapPz_conc%arm(1,1,1:cld%mapConc%n3d,1:cld%mapConc%nx,1:cld%mapConc%ny)
+        endif
         
       else
         ! 
@@ -3961,7 +4012,8 @@ endif
       return
     end if
 
-    if (fu_content(nlptr, 'method') == '4D') then
+    if (fu_content(nlptr, 'method') == '4D' .and. &
+        & fu_str_u_case(fu_content(nlptr, 'exact_v5_adjoint')) /= 'YES') then
       call set_da_source_indices(1)
       force_3sources = .true.
       call msg('Setting number of sources 4d-var:', DA_NUM_SOURCES)

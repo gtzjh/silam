@@ -26,6 +26,7 @@ module observations_in_situ
   public inject_in_situ
   public observe_in_situ
   public fu_in_situ_time_weight
+  public inject_in_situ_mass_gradient
   public observe_eruption
 
   public fu_initInSituObservation
@@ -896,6 +897,50 @@ call msg('Mean over concentration', sum(map_c%arM))
     enddo !ind_obs
 
   end subroutine observe_in_situ
+
+  ! Transpose of the node-mode nearest-cell concentration observation in the
+  ! Euclidean mass coordinates used by the discrete V5 adjoint.
+  subroutine inject_in_situ_mass_gradient(obs, now, timestep, bar_mass)
+    type(inSituObservation), intent(in) :: obs
+    type(silja_time), intent(in) :: now
+    type(silja_interval), intent(in) :: timestep
+    real(r8k), intent(inout) :: bar_mass(:,:,:)
+    integer :: ii, ix, iy, iz
+    real :: weight, mass2obs
+    real(r8k) :: residual_gradient
+
+    if (.not. obs%station%inThisSubdomain) return
+    if (timestep <= zero_interval) then
+      call set_error('Exact V5 station gradient requires the forward time step', 'inject_in_situ_mass_gradient')
+      return
+    endif
+    if (obs%iInterpolation /= nearest_point .or. obs%ifmmr .or. obs%num_obs_species /= 1) then
+      call set_error('Exact V5 requires single-species nearest-cell concentration observations', &
+                     & 'inject_in_situ_mass_gradient')
+      return
+    endif
+    if (obs%ind_obs2transp(1) /= 1 .or. obs%cell_volume <= 0.) then
+      call set_error('Invalid exact V5 station species or volume', 'inject_in_situ_mass_gradient')
+      return
+    endif
+    ix = obs%station%ix_dispersion
+    iy = obs%station%iy_dispersion
+    iz = obs%ilevel
+    mass2obs = 1. / obs%cell_volume
+    do ii = 1, obs%datalength
+      if (obs%endTimes(ii) < now-timestep) cycle
+      if (obs%endTimes(ii) > now+timestep+obs%max_duration) exit
+      if (obs%modelData(ii) == real_missing) cycle
+      weight = fu_in_situ_time_weight(obs%endTimes(ii), obs%durations(ii), now, timestep)
+      if (weight <= 0.) cycle
+      if (obs%variance(ii) <= 0.) then
+        call set_error('Invalid exact V5 observation variance', 'inject_in_situ_mass_gradient')
+        return
+      endif
+      residual_gradient = (real(obs%modelData(ii), r8k)-real(obs%obsData(ii), r8k)) / obs%variance(ii)
+      bar_mass(iz,ix,iy) = bar_mass(iz,ix,iy) + residual_gradient * weight * mass2obs * obs%scale_transp2obs(1)
+    enddo
+  end subroutine inject_in_situ_mass_gradient
 
 !******************************************************************************************
 

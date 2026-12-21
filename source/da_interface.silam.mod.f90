@@ -1471,7 +1471,7 @@ contains
       return
     endif
     nsteps = nint(fu_sec8(model%rules%darules%assim_window) / fu_sec8(model%rules%timestep))
-    if (nsteps < 1 .or. model%rules%timestep*nsteps /= model%rules%darules%assim_window) then
+    if (nsteps < 1 .or. .not. (model%rules%timestep*nsteps == model%rules%darules%assim_window)) then
       call set_error('Exact V5 requires an integral number of steps in the assimilation window', sub_name)
       return
     endif

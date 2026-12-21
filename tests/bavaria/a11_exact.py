@@ -34,6 +34,7 @@ COST_TOL = 0.001
 MIN_SIGNAL = 1e-10
 GRADIENT_RECORD_RTOL = 8 * np.finfo(np.float32).eps
 GRADIENT_RECORD_COLUMNS = 3
+NATIVE_FIXED_MIN, NATIVE_FIXED_MAX = np.float32(1e-6), 1e6
 MIN_PASSES = 2
 MASS_INVENTORY_COLUMNS = 7
 CPU_COUNT = 4
@@ -54,7 +55,9 @@ COST = re.compile(
 CONTROL_GRADIENT_HEADER = re.compile(
     rf"# exact_v5_control_gradient count=\s*(\d+)\s+xscale=\s*({NUMBER})"
 )
-GRADIENT_LOG = re.compile(rf"\|\|grad\|\|\s*=\s*({NUMBER})")
+GRADIENT_LOG = re.compile(
+    rf"(?m)^[ \t]*4DVAR: \|\|grad\|\|[ \t]*=[ \t]*({NUMBER})[ \t]*$"
+)
 LOG_FILE = re.compile(
     r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)"
 )
@@ -92,11 +95,44 @@ def require(condition: object, message: object) -> None:
         raise AssertionError(message)
 
 
+def read_gradient_norms(
+    runtime_log: str, stdout_runtime: str
+) -> tuple[float, float]:
+    """Read the unique norms and check native log rounding."""
+    native_norms = GRADIENT_LOG.findall(runtime_log)
+    stdout_norms = GRADIENT_LOG.findall(stdout_runtime)
+    require(
+        len(native_norms) == len(stdout_norms) == 1,
+        "Missing unique initial gradient norm in both logs",
+    )
+    reported_norm = float(stdout_norms[0])
+    require(
+        np.isfinite(reported_norm) and reported_norm > 0,
+        "Invalid initial gradient norm",
+    )
+    # msg_real4 uses PRINT* on stdout and F15.7 or E15.7 in the native
+    # log. Check its exact rounded value while using stdout precision.
+    native_precision_norm = np.float32(reported_norm)
+    native_format = (
+        ".7f"
+        if NATIVE_FIXED_MIN < native_precision_norm < NATIVE_FIXED_MAX
+        else ".6e"
+    )
+    native_logged_norm = float(native_norms[0])
+    np.testing.assert_equal(
+        native_logged_norm,
+        float(format(native_precision_norm, native_format)),
+        "Native gradient norm differs from the rounded stdout norm",
+    )
+    return native_logged_norm, reported_norm
+
+
 def read_control_gradient(
     grads_path: Path,
     raw_field: np.ndarray,
     background_field: np.ndarray,
     runtime_log: str,
+    stdout_runtime: str,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Validate the unshifted and legacy optimizer gradients."""
     diagnostic = grads_path.with_name(
@@ -142,12 +178,8 @@ def read_control_gradient(
         rtol=GRADIENT_RECORD_RTOL,
         atol=0,
     )
-    norms = GRADIENT_LOG.findall(runtime_log)
-    require(len(norms) == 1, "Missing unique initial gradient norm")
-    reported_norm = float(norms[0])
-    require(
-        np.isfinite(reported_norm) and reported_norm > 0,
-        "Invalid initial gradient norm",
+    native_logged_norm, reported_norm = read_gradient_norms(
+        runtime_log, stdout_runtime
     )
     computed_norm = float(np.linalg.norm(unshifted))
     np.testing.assert_allclose(
@@ -167,7 +199,8 @@ def read_control_gradient(
         "sha256": diagnostic_hash,
         "count": count,
         "xscale": xscale,
-        "native_logged_norm": reported_norm,
+        "native_logged_norm": native_logged_norm,
+        "stdout_logged_norm": reported_norm,
         "unshifted_norm": computed_norm,
         "optimizer_norm": float(np.linalg.norm(optimizer)),
         "max_legacy_rounding_error": float(
@@ -871,6 +904,7 @@ for phase in (cases[:1], cases[1:]):
                 raw_gradient,
                 background,
                 log,
+                stdout_text[stdout_banners[0].end() :],
             )
             require(
                 np.all(legacy_gradient[sparse_mask == 0] == 0),

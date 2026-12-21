@@ -131,8 +131,10 @@ REPLAY_RTOL, REPLAY_ATOL = 1e-4, 1e-6
 
 if acceptance == "A13":
     # Each example is read through the same checks as a production log.
+    serial_banner = re.compile(r"(?m)^[ \t]*Serial version[ \t]*$")
     EXAMPLE_ANALYSIS = "analysis_da_2020-03-09_23_00_00_UTC.grads"
     EXAMPLE_LOG = (
+        "Serial version\n"
         "DA: Analysis time: 2020-03-09 23:00:00\n"
         "DA: Iter   0: [obs] + [b_emis] = 12. + 0. = 12.\n"
         "DA: ||grad|| = 2.\n"
@@ -141,18 +143,75 @@ if acceptance == "A13":
         "DA: Applying iteration (cost): 1\n"
         f"DA: Analysis written to {EXAMPLE_ANALYSIS}\n"
     )
+    EXAMPLE_WEATHER = EXAMPLE_LOG.replace(
+        "DA: Analysis time: 2020-03-09 23:00:00\n",
+        "Analysis time:\n"
+        "Analysis time:1800-01-01 00:00:0.0\n"
+        "Analysis time:2020-03-01 00:00:0.0\n"
+        "4DVAR: Analysis time: 2020-03-09 23:00:0.0\n"
+        "Analysis time:2020-03-09 23:00:0.0\n",
+    )
+    # The binary includes its compile-time Git diff in the native log.
+    EXAMPLE_DIFF = (
+        "diff --git a/source/da_driver.silam.mod.f90 "
+        "b/source/da_driver.silam.mod.f90\n"
+        "+ call msg('assimilate returned with error, "
+        "fallback to background')\n"
+        "+ call msg('DA: Iter 0: [obs] + [b_emis] = 1. + 0. = 1.')\n"
+        "+ call msg('DA: ||grad|| = 0.')\n"
+        "+ call msg('DA: Applying iteration (cost): 2')\n"
+    )
     fixtures = {
         "valid": (EXAMPLE_LOG, ""),
+        "valid_with_diff": (EXAMPLE_DIFF + EXAMPLE_LOG, ""),
+        "valid_with_weather": (EXAMPLE_DIFF + EXAMPLE_WEATHER, ""),
         "fallback": (
             EXAMPLE_LOG
             + "assimilate returned with error, fallback to background\n",
             "fallback",
+        ),
+        "fallback_with_diff": (
+            EXAMPLE_DIFF
+            + EXAMPLE_LOG
+            + "assimilate returned with error, fallback to background\n",
+            "fallback",
+        ),
+        "missing_banner": (
+            EXAMPLE_LOG.removeprefix("Serial version\n"),
+            "runtime banner",
+        ),
+        "duplicate_banner": (
+            EXAMPLE_LOG + "Serial version\n",
+            "runtime banner",
         ),
         "zero_gradient": (
             EXAMPLE_LOG.replace("||grad|| = 2.", "||grad|| = 0."),
             "gradient",
         ),
         "wrong_year": (EXAMPLE_LOG.replace("2020", "2021"), "year"),
+        "wrong_analysis_year": (
+            EXAMPLE_WEATHER.replace(
+                "4DVAR: Analysis time: 2020", "4DVAR: Analysis time: 2021"
+            ),
+            "analysis time",
+        ),
+        "wrong_analysis_hour": (
+            EXAMPLE_WEATHER.replace(
+                "4DVAR: Analysis time: 2020-03-09 23:00:0.0",
+                "4DVAR: Analysis time: 2020-03-09 22:00:0.0",
+            ),
+            "analysis time",
+        ),
+        "weather_only_analysis_time": (
+            EXAMPLE_WEATHER.replace(
+                "4DVAR: Analysis time: 2020-03-09 23:00:0.0\n", ""
+            ),
+            "analysis time",
+        ),
+        "duplicate_analysis_time": (
+            EXAMPLE_WEATHER + "4DVAR: Analysis time: 2020-03-09 23:00:0.0\n",
+            "analysis time",
+        ),
         "missing_analysis": (EXAMPLE_LOG.rsplit("DA:", 1)[0], "analysis"),
     }
     for label, (content, _) in fixtures.items():
@@ -172,15 +231,29 @@ if acceptance == "A13":
                 message = f"BLOCKED A13 {year}: missing {output_path}"
                 raise AssertionError(message)
             output = output_path.read_text(encoding="utf-8", errors="replace")
-            native = LOG_FILE.findall(output)
+            stdout_banners = list(serial_banner.finditer(output))
+            if len(stdout_banners) != 1:
+                message = f"BLOCKED A13 {year}: missing unique stdout runtime"
+                raise AssertionError(message)
+            native = LOG_FILE.findall(output[stdout_banners[0].end() :])
             if len(native) != 1 or not (case / native[0].strip()).is_file():
                 message = f"BLOCKED A13 {year}: missing unique native log"
                 raise AssertionError(message)
             log_path = case / native[0].strip()
 
         log = log_path.read_text(encoding="utf-8", errors="replace")
+        runtime_banners = list(serial_banner.finditer(log))
+        # Only runtime lines are evidence of assimilation and replay.
+        log = (
+            log[runtime_banners[0].end() :]
+            if len(runtime_banners) == 1
+            else ""
+        )
         applications = APPLIED.findall(log)
         analysis = WRITTEN.findall(log)
+        analysis_times = re.findall(
+            r"(?m)^(?:4DVAR|DA): Analysis time:[ \t]*([^\r\n]*)$", log
+        )
         annual_cost_rows = COST.findall(log)
         evaluations = {
             int(iteration): (float(obs), float(background), float(total))
@@ -192,14 +265,18 @@ if acceptance == "A13":
             int(row[0]) for row in annual_cost_rows
         ] == list(range(len(annual_cost_rows)))
         fault = ""
-        if FALLBACK.search(log):
+        if len(runtime_banners) != 1:
+            fault = "runtime banner"
+        elif FALLBACK.search(log):
             fault = "fallback"
         elif len(analysis) != 1 or len(applications) != 1:
             fault = "analysis"
-        elif f"{year}-03-09" not in Path(analysis[0]).name or re.findall(
-            r"Analysis time:\s*(\d{4}-\d\d-\d\d)", log
-        ) != [f"{year}-03-09"]:
+        elif f"{year}-03-09" not in Path(analysis[0]).name:
             fault = "year"
+        elif len(analysis_times) != 1 or not re.fullmatch(
+            rf"{year}-03-09 23:00:0{{1,2}}(?:\.0)?", analysis_times[0].strip()
+        ):
+            fault = "analysis time"
         elif (
             len(norms) != len(evaluations)
             or not np.isfinite(norms).all()

@@ -66,6 +66,8 @@ COV_STDEV = 31.6227766
 EPSILONS = (0.01, 0.005, 0.0025)
 MIN_DIRECTION_SIGNAL = 1e-10
 MIN_MATCHING_STEPS = 2
+MIN_WEATHER_WINDOW_HOURS = 60
+MIN_WEATHER_TRIALS = 2
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
 ASSIGNMENT = re.compile(r"(?m)^[ \t]*([\w]+)[ \t]*=[ \t]*([^!#\r\n]*)")
 DA_BLOCK = re.compile(
@@ -95,6 +97,24 @@ OBS_STATS = re.compile(
 LOG_FILE = re.compile(
     r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)"
 )
+NATIVE_TIME = r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{1,2}\.\d)"
+MODEL_STEP = re.compile(
+    rf"(?m)^Time in loop now:[ \t]*{NATIVE_TIME}[ \t]*, run to:[ \t]*"
+    rf"{NATIVE_TIME}[ \t]*$"
+)
+WEATHER_BRACKET = re.compile(
+    rf"(?m)^Exact V5 weather bracket at[ \t]*{NATIVE_TIME}[ \t]*:[ \t]*"
+    rf"{NATIVE_TIME}[ \t]*to[ \t]*{NATIVE_TIME}[ \t]*$"
+)
+WEATHER_REWIND = re.compile(
+    rf"(?m)^Exact V5 rewinding dynamic meteorological caches to[ \t]*"
+    rf"{NATIVE_TIME}[ \t]*$"
+)
+WEATHER_REBUILT = re.compile(
+    rf"(?m)^Exact V5 meteorological cache rebuilt through[ \t]*{NATIVE_TIME}"
+    rf"[ \t]*, bracket:[ \t]*{NATIVE_TIME}[ \t]*to[ \t]*{NATIVE_TIME}[ \t]*$"
+)
+REPLAY_MARKER = re.compile(r"(?m)^4DVAR: Will do final forecast[ \t]*$")
 LEVELS = np.array([25.0, 100.0, 350.0, 1050.0, 2550.0, 5050.0])
 GROUND_LEVEL = LEVELS[0]
 FIELD_UNITS = {
@@ -897,10 +917,11 @@ if acceptance == "A11":
             "tail-control",
             "tail",
             "clipped-gradient",
+            "weather-rewind",
         )
     )
     tail_roles = {"tail-control", "tail"}
-    covariance_roles = {"correlated", *tail_roles}
+    covariance_roles = {"correlated", "weather-rewind", *tail_roles}
     optimization_roles = covariance_roles | {"clipped-gradient"}
     tail_duration = 2 * HOUR
     obs_windows: dict[str, list[tuple[datetime, float]]] = {
@@ -1053,12 +1074,37 @@ if acceptance == "A11":
         case.mkdir()
         (case / "hourly").mkdir()
         (case / "iteration").mkdir()
+        # Begin the extra window during the reference's zero-pollen
+        # spin-up. Its 71 hours exceed the 59-hour weather cache span
+        # of the earlier failure. Keep the original observations.
+        case_da_begin = (
+            spinup_end - 12 * HOUR if role == "weather-rewind" else spinup_end
+        )
         analysis_end = end - tail_duration if role in tail_roles else end
         case_end = {
             "reference": reference_end,
             "tail-control": analysis_end,
         }.get(role, end)
-        case_da_hours = (analysis_end - spinup_end) // HOUR
+        case_da_hours = (analysis_end - case_da_begin) // HOUR
+        if role == "weather-rewind":
+            if case_da_hours <= MIN_WEATHER_WINDOW_HOURS:
+                message = "BLOCKED A11: weather-rewind window too short"
+                raise AssertionError(message)
+            extension_times = [
+                case_da_begin + step * STEP
+                for step in range((spinup_end - case_da_begin) // STEP + 1)
+            ]
+            if any(
+                baseline_flux[stamp] != 0 or concentrations[stamp] != 0
+                for stamp in extension_times
+            ):
+                message = "A11 weather-rewind: extension has reference pollen"
+                raise AssertionError(message)
+            result["weather_rewind_reference"] = {
+                "zero_pollen_from": case_da_begin.isoformat(),
+                "zero_pollen_through": spinup_end.isoformat(),
+                "zero_pollen_nodes": len(extension_times),
+            }
         mask_file = case / "mask.nc"
         shutil.copyfile(mask_path, mask_file)
         with Dataset(mask_file, "r+") as nc:
@@ -1106,6 +1152,11 @@ if acceptance == "A11":
                 for purpose, definitions in obs_windows.items()
             }
         if role != "reference":
+            # Trace actual meteorological buffers for this test only.
+            ctl_text = ctl_text.replace(
+                "exact_v5_adjoint = YES",
+                "exact_v5_adjoint = YES\n   exact_v5_trace = YES",
+            )
             covariance = cov_text
             if role == "clipped-gradient":
                 covariance = covariance.replace(
@@ -1127,8 +1178,8 @@ if acceptance == "A11":
                 encoding="utf-8",
             )
             replacements_by_key = {
-                "first_analysis_time": f"{spinup_end:%Y %m %d %H %M} 0.",
-                "last_analysis_time": f"{spinup_end:%Y %m %d %H %M} 0.",
+                "first_analysis_time": f"{case_da_begin:%Y %m %d %H %M} 0.",
+                "last_analysis_time": f"{case_da_begin:%Y %m %d %H %M} 0.",
                 "assimilation_window": f"{case_da_hours} hr",
                 "interval_between_assimilations": f"{case_da_hours} hr",
                 "cov_setup_emission": str(cov_fixture),
@@ -1436,7 +1487,7 @@ if acceptance == "A11":
             # The gradient consumes the forward tape in strict reverse
             # order (enforced by v5_tape_read_step). Keep each tape
             # lifecycle separate, including cost-only trials.
-            assimilation_steps = (analysis_end - spinup_end) // STEP
+            assimilation_steps = (analysis_end - case_da_begin) // STEP
             tape_plans = list(
                 re.finditer(
                     r"(?m)^Exact V5 tape planned steps=(\d+) bytes=(\d+) "
@@ -1533,7 +1584,216 @@ if acceptance == "A11":
                     f"{role}: exact tape and gradient evaluation counts differ"
                 )
             run_evidence["exact_tapes"] = tape_lifecycles
-            if role in tail_roles:
+            # A complete tape can leave weather cached at the end of
+            # the trial. Check the hourly buffers at every forward step
+            # independently of the tape and the source trajectory.
+            replay_markers = list(REPLAY_MARKER.finditer(log))
+            weather_phases = []
+            if (
+                not tape_plans
+                or len(replay_markers) != 1
+                or tape_plans[-1].start() >= replay_markers[0].start()
+            ):
+                failures.append(f"{role}: missing weather trial or replay")
+            else:
+                phase_offsets = [
+                    0,
+                    *(plan.start() for plan in tape_plans),
+                    replay_markers[0].start(),
+                    len(log),
+                ]
+                phase_windows = [
+                    ("spinup", start, case_da_begin),
+                    *(
+                        (
+                            f"trial-{index}",
+                            case_da_begin,
+                            analysis_end if index else case_end,
+                        )
+                        for index in range(len(tape_plans))
+                    ),
+                    ("replay", case_da_begin, case_end),
+                ]
+                for phase_index, (phase, begin, finish) in enumerate(
+                    phase_windows
+                ):
+                    phase_log = log[
+                        phase_offsets[phase_index] : phase_offsets[
+                            phase_index + 1
+                        ]
+                    ]
+                    expected_now = [
+                        begin + step * STEP
+                        for step in range((finish - begin) // STEP)
+                    ]
+                    expected_past = [
+                        (stamp + STEP / 2).replace(
+                            minute=0, second=0, microsecond=0
+                        )
+                        for stamp in expected_now
+                    ]
+                    expected_brackets = [
+                        (now, past, past + HOUR)
+                        for now, past in zip(
+                            expected_now, expected_past, strict=True
+                        )
+                    ]
+                    model_steps = list(MODEL_STEP.finditer(phase_log))
+                    weather_steps = list(WEATHER_BRACKET.finditer(phase_log))
+                    model_times = [
+                        tuple(
+                            datetime.strptime(
+                                stamp, "%Y-%m-%d %H:%M:%S.%f"
+                            ).replace(tzinfo=UTC)
+                            for stamp in step.groups()
+                        )
+                        for step in model_steps
+                    ]
+                    actual_brackets = [
+                        tuple(
+                            datetime.strptime(
+                                stamp, "%Y-%m-%d %H:%M:%S.%f"
+                            ).replace(tzinfo=UTC)
+                            for stamp in step.groups()
+                        )
+                        for step in weather_steps
+                    ]
+                    if (
+                        model_times
+                        != [(stamp, finish) for stamp in expected_now]
+                        or actual_brackets != expected_brackets
+                        or any(
+                            not step.start() < bracket.start() < next_start
+                            for step, bracket, next_start in zip(
+                                model_steps,
+                                weather_steps,
+                                [
+                                    *(
+                                        step.start()
+                                        for step in model_steps[1:]
+                                    ),
+                                    len(phase_log),
+                                ],
+                                strict=False,
+                            )
+                        )
+                    ):
+                        failures.append(
+                            f"{role} {phase}: wrong weather bracket or step"
+                        )
+                    weather_hours = len({row[1] for row in actual_brackets})
+                    if (
+                        role == "weather-rewind"
+                        and phase != "spinup"
+                        and weather_hours <= MIN_WEATHER_WINDOW_HOURS
+                    ):
+                        failures.append(
+                            f"{role} {phase}: insufficient weather extent"
+                        )
+                    phase_evidence = {
+                        "phase": phase,
+                        "start": begin.isoformat(),
+                        "end": finish.isoformat(),
+                        "steps": len(actual_brackets),
+                        "expected_steps": len(expected_now),
+                        "weather_hours": weather_hours,
+                    }
+                    rewinds = list(WEATHER_REWIND.finditer(phase_log))
+                    rebuilt = list(WEATHER_REBUILT.finditer(phase_log))
+                    # The first trial directly follows spin-up. Later
+                    # trials and the replay restart an earlier hour.
+                    expected_rewinds = int(phase not in {"spinup", "trial-0"})
+                    if (
+                        len(rewinds) != expected_rewinds
+                        or len(rebuilt) != expected_rewinds
+                    ):
+                        failures.append(
+                            f"{role} {phase}: missing or extra weather rewind"
+                        )
+                    elif expected_rewinds:
+                        previous_step = begin - STEP
+                        previous_hour = previous_step.replace(minute=0)
+                        rewind_time, *rebuild_bracket = (
+                            datetime.strptime(
+                                stamp, "%Y-%m-%d %H:%M:%S.%f"
+                            ).replace(tzinfo=UTC)
+                            for stamp in (
+                                *rewinds[0].groups(),
+                                *rebuilt[0].groups(),
+                            )
+                        )
+                        if (
+                            rewind_time != begin
+                            or rebuild_bracket
+                            != [
+                                previous_step,
+                                previous_hour,
+                                previous_hour + HOUR,
+                            ]
+                            or not model_steps
+                            or not rewinds[0].end()
+                            < rebuilt[0].start()
+                            < model_steps[0].start()
+                        ):
+                            failures.append(
+                                f"{role} {phase}: bad weather rebuild endpoint"
+                            )
+                        # Read both files per hour from the prior UTC
+                        # day through the restart boundary.
+                        rebuild_log = phase_log[
+                            rewinds[0].end() : rebuilt[0].start()
+                        ]
+                        rebuild_start = max(
+                            start,
+                            begin.replace(hour=0, minute=0) - 24 * HOUR,
+                        )
+                        expected_hours = [
+                            f"{rebuild_start + offset * HOUR:%Y%m%d%H}"
+                            for offset in range(
+                                (begin - rebuild_start) // HOUR + 1
+                            )
+                        ]
+                        reads = re.findall(
+                            rf"(?m)^Storing to supermarket [^\n]* multitime: "
+                            rf"{re.escape(str(weather))}/(\d{{10}})"
+                            r"\.(ml|sfc)[ \t]*$",
+                            rebuild_log,
+                        )
+                        for suffix in ("ml", "sfc"):
+                            read_hours = list(
+                                dict.fromkeys(
+                                    hour
+                                    for hour, ext in reads
+                                    if ext == suffix
+                                )
+                            )
+                            if read_hours != expected_hours:
+                                failures.append(
+                                    f"{role} {phase}: missing {suffix} data"
+                                )
+                        if MODEL_STEP.search(
+                            rebuild_log
+                        ) or WEATHER_BRACKET.search(rebuild_log):
+                            failures.append(
+                                f"{role} {phase}: model advanced in rebuild"
+                            )
+                        phase_evidence["rewind_start"] = (
+                            rewind_time.isoformat()
+                        )
+                        phase_evidence["rebuild_through"] = rebuild_bracket[
+                            0
+                        ].isoformat()
+                        phase_evidence["rebuild_file_reads"] = reads
+                    weather_phases.append(phase_evidence)
+            run_evidence["weather_phases"] = weather_phases
+            if (
+                role == "weather-rewind"
+                and len(tape_plans) < MIN_WEATHER_TRIALS
+            ):
+                failures.append(
+                    f"{role}: multi-trial long weather window not exercised"
+                )
+            if role in tail_roles or role == "weather-rewind":
                 markers = list(
                     re.finditer(r"Prepare TLA step, ind_step:\s*(\d+)", log)
                 )
@@ -1554,8 +1814,7 @@ if acceptance == "A11":
                             ),
                         )
                     )
-                assimilation_steps = (analysis_end - spinup_end) // STEP
-                forecast_steps = (case_end - spinup_end) // STEP
+                forecast_steps = (case_end - case_da_begin) // STEP
                 expected_events: list[tuple[int, int, int]] = []
                 for evaluation in range(len(tape_lifecycles)):
                     trial_steps = (
@@ -2032,11 +2291,7 @@ if acceptance == "A11":
                 # Source reports are at midstep; flux outputs use the
                 # right interval endpoint. Check the raw source before
                 # control and the actual injected mass after control.
-                replay_markers = list(
-                    re.finditer(
-                        r"(?m)^4DVAR: Will do final forecast[ \t]*$", log
-                    )
-                )
+                replay_markers = list(REPLAY_MARKER.finditer(log))
                 if len(replay_markers) != 1:
                     message = f"A11 {role}: missing unique replay marker"
                     raise AssertionError(message)
@@ -2067,7 +2322,9 @@ if acceptance == "A11":
                         mass_by_step[endpoint] = float(grains)
                     step_mass[mass_tag] = mass_by_step
                 replay_times = {
-                    stamp for stamp in quarter_hour_flux if stamp > spinup_end
+                    stamp
+                    for stamp in quarter_hour_flux
+                    if stamp > case_da_begin
                 }
                 positive_reference_times = {
                     stamp for stamp in replay_times if baseline_flux[stamp] > 0
@@ -2251,6 +2508,16 @@ if acceptance == "A11":
         or not np.array_equal(analyses["tail"], analyses["tail-control"])
     ):
         failures.append("tail: original window gradient or control changed")
+
+    if not np.allclose(
+        grad_fields["weather-rewind"],
+        grad_fields["correlated"],
+        rtol=GRAD_TOL,
+        atol=1e-8,
+    ):
+        failures.append(
+            "weather-rewind: zero-pollen extension changed first gradient"
+        )
 
     correlated = grad_fields["correlated"]
     diagonal = float(correlated[iy, ix])

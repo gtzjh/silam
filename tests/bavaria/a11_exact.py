@@ -329,13 +329,41 @@ require(
 sparse_mask = np.zeros_like(mask)
 for cell in selected:
     sparse_mask[cell] = mask[cell]
-# Both source centres and a third station downstream of the first.
-# The 4D operator uses nearest-cell sampling as in the original A11.
+# Earlier independent reference runs identified zero-signal stations.
+# Use nearby plume cells while retaining both original source controls
+# and the independently chosen hourly peak for the instantaneous anchor.
 first_y, first_x = selected[0]
 third = (first_y, min(NX - 1, first_x + 2))
-if third in selected:
+if args.scenario == "era5":
+    second_site = selected[1]
+    previous_station = third
     third = (first_y, first_x - 1)
-sites = [*selected, third]
+    fixture_basis = {
+        "previous_station": previous_station,
+        "replacement_station": third,
+        "metric": "hourly peak, grains/m3",
+        "previous_signal": 0.0,
+        "replacement_signal": 0.0728697851300,
+        "reference_peak_utc": "2020-03-23T18:00:00+00:00",
+    }
+else:
+    second_site = (first_y, first_x + 1)
+    require(second_site not in selected, "Expected a non-source plume cell")
+    fixture_basis = {
+        "previous_station": selected[1],
+        "replacement_station": second_site,
+        "metric": "same 24-hour mean, grains/m3",
+        "previous_signal": 0.0,
+        "replacement_signal": (
+            1.86015873029828 if args.scenario == "dry" else 1.326922238891996
+        ),
+        "positive_nodes": 97 if args.scenario == "dry" else 82,
+        "total_nodes": 97,
+    }
+    if third in selected:
+        third = (first_y, first_x - 1)
+sites = [selected[0], second_site, third]
+result["earlier_reference_station_basis"] = fixture_basis
 require(len(set(sites)) == len(sites), "Duplicate station locations")
 windows = [(end - HOUR, 48), (end, 24), (end, 0)]
 require(

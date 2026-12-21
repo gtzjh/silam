@@ -550,6 +550,7 @@ if acceptance == "A11":
         raise AssertionError(message)
     da_expected = {
         "method": "4D_SEQ",
+        "exact_v5_adjoint": "YES",
         "control_variable": "emission_correction",
         "analysis_substance": SPECIES,
         "interval_between_assimilations": ASSIM_HOURS,
@@ -1432,6 +1433,106 @@ if acceptance == "A11":
                     f"{role}: expected exactly one cost evaluation"
                 )
 
+            # The gradient consumes the forward tape in strict reverse
+            # order (enforced by v5_tape_read_step). Keep each tape
+            # lifecycle separate, including cost-only trials.
+            assimilation_steps = (analysis_end - spinup_end) // STEP
+            tape_plans = list(
+                re.finditer(
+                    r"(?m)^Exact V5 tape planned steps=(\d+) bytes=(\d+) "
+                    r"budget=(\d+)[ \t]*$",
+                    log,
+                )
+            )
+            tape_lifecycles = []
+            for plan_index, tape_plan in enumerate(tape_plans):
+                next_plan_start = (
+                    tape_plans[plan_index + 1].start()
+                    if plan_index + 1 < len(tape_plans)
+                    else len(log)
+                )
+                tape_log = log[tape_plan.end() : next_plan_start]
+                forward_done = list(
+                    re.finditer(
+                        r"(?m)^Exact V5 tape forward complete: steps=(\d+) "
+                        r"allocated bytes=(\d+)[ \t]*$",
+                        tape_log,
+                    )
+                )
+                reverse_done = list(
+                    re.finditer(
+                        r"(?m)^Exact V5 adjoint steps completed:"
+                        r"\s*(\d+)[ \t]*$",
+                        tape_log,
+                    )
+                )
+                tape_closed = list(
+                    re.finditer(
+                        r"(?m)^Exact V5 tape closed: planned steps=(\d+) "
+                        r"recorded=(\d+) reverse reads=(\d+) "
+                        r"peak allocated bytes=(\d+)[ \t]*$",
+                        tape_log,
+                    )
+                )
+                if len(forward_done) != 1 or len(tape_closed) != 1:
+                    failures.append(f"{role}: exact tape lifecycle incomplete")
+                    continue
+                planned_steps, planned_bytes, byte_budget = map(
+                    int, tape_plan.groups()
+                )
+                recorded_steps, allocated_bytes = map(
+                    int, forward_done[0].groups()
+                )
+                closed_steps, stored_steps, reverse_reads, peak_bytes = map(
+                    int, tape_closed[0].groups()
+                )
+                if (
+                    {planned_steps, recorded_steps, closed_steps, stored_steps}
+                    != {assimilation_steps}
+                    or not 0 < allocated_bytes <= planned_bytes <= byte_budget
+                    or not allocated_bytes <= peak_bytes <= byte_budget
+                    or forward_done[0].start() >= tape_closed[0].start()
+                ):
+                    failures.append(
+                        f"{role}: incorrect forward tape extent or storage"
+                    )
+                if reverse_reads == 0:
+                    if reverse_done:
+                        failures.append(
+                            f"{role}: cost-only tape has reverse completion"
+                        )
+                elif (
+                    reverse_reads != assimilation_steps
+                    or len(reverse_done) != 1
+                    or int(reverse_done[0][1]) != assimilation_steps
+                    or not forward_done[0].start()
+                    < reverse_done[0].start()
+                    < tape_closed[0].start()
+                ):
+                    failures.append(f"{role}: exact reverse tape incomplete")
+                tape_lifecycles.append(
+                    {
+                        "planned_steps": planned_steps,
+                        "recorded_steps": recorded_steps,
+                        "reverse_reads": reverse_reads,
+                        "planned_bytes": planned_bytes,
+                        "peak_bytes": peak_bytes,
+                        "budget_bytes": byte_budget,
+                    }
+                )
+            if (
+                len(cost_rows) != len(norms)
+                or sum(
+                    life["reverse_reads"] == assimilation_steps
+                    for life in tape_lifecycles
+                )
+                != len(norms)
+                or len(tape_lifecycles) != len(tape_plans)
+            ):
+                failures.append(
+                    f"{role}: exact tape and gradient evaluation counts differ"
+                )
+            run_evidence["exact_tapes"] = tape_lifecycles
             if role in tail_roles:
                 markers = list(
                     re.finditer(r"Prepare TLA step, ind_step:\s*(\d+)", log)
@@ -1456,17 +1557,13 @@ if acceptance == "A11":
                 assimilation_steps = (analysis_end - spinup_end) // STEP
                 forecast_steps = (case_end - spinup_end) // STEP
                 expected_events: list[tuple[int, int, int]] = []
-                for evaluation in range(len(cost_rows)):
+                for evaluation in range(len(tape_lifecycles)):
                     trial_steps = (
                         assimilation_steps if evaluation else forecast_steps
                     )
                     expected_events.extend(
                         (index, int(evaluation == 0), int(evaluation > 0))
                         for index in range(1, trial_steps + 1)
-                    )
-                    expected_events.extend(
-                        (index, 0, 1)
-                        for index in range(assimilation_steps, 0, -1)
                     )
                 expected_events.extend(
                     (index, 0, 1) for index in range(1, forecast_steps + 1)

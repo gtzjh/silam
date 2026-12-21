@@ -38,7 +38,7 @@ lon = 8.525 + 0.05 * np.arange(NX)
 lat = 47.025 + 0.05 * np.arange(NY)
 SPECIES = "POLLEN_BIRCH"
 YEAR = 2020
-SUFFIX = f"{YEAR}-03-09_23_00_00_UTC"
+SUFFIX = f"{YEAR}-03-09_23_00_0_0_UTC"
 target = (40, 70)
 negative = (41, 71)
 fraction = np.zeros((NY, NX), dtype="f4")
@@ -53,10 +53,21 @@ if not (abs(1.2 / 0.8 - 1.5) < SCALE_TOL):
     raise AssertionError(message)
 fixtures = {
     "valid": "",
+    "legacy-name": "",
     "big-endian": "",
     "reverse": "",
     "year": "year",
+    "wrong-analysis-name-year": "year/time",
+    "wrong-analysis-name-time": "year/time",
+    "wrong-log-time": "year/time",
+    "duplicate-analysis-time": "year/time",
+    "missing-banner": "runtime banner",
+    "duplicate-banner": "runtime banner",
+    "runtime-fallback": "successful selected analysis",
     "shifted": "grid",
+    "wrong-layer": "surface",
+    "multiple-layers": "surface",
+    "wrong-vertical-method": "metadata",
     "duplicate-analysis": "unique",
     "selected-mismatch": "selected",
     "species": "species",
@@ -71,8 +82,15 @@ for label, failure in fixtures.items():
     fixture = evidence / label
     analysis_dir = fixture / "EXP2/iteration"
     analysis_dir.mkdir(parents=True)
-    analysis = analysis_dir / f"analysis_da_{SUFFIX}.grads"
-    selected = analysis_dir / f"control_da_{SUFFIX}_02.grads"
+    suffix = SUFFIX
+    if label == "legacy-name":
+        suffix = f"{YEAR}-03-09_23_00_00_UTC"
+    elif label == "wrong-analysis-name-year":
+        suffix = suffix.replace(str(YEAR), "2021")
+    elif label == "wrong-analysis-name-time":
+        suffix = suffix.replace("_23_", "_22_")
+    analysis = analysis_dir / f"analysis_da_{suffix}.grads"
+    selected = analysis_dir / f"control_da_{suffix}_02.grads"
     paths = [analysis, selected]
     if label == "duplicate-analysis":
         paths.append(analysis_dir / f"analysis_da_{SUFFIX}_copy.grads")
@@ -90,11 +108,24 @@ for label, failure in fixtures.items():
         species = "POLLEN_ALDER" if label == "species" else SPECIES
         metadata_year = 2021 if label == "year" else YEAR
         x_start = lon[0] + (0.025 if label == "shifted" else 0)
+        level_definition = "1 LEVELS -1.00000"
+        if label == "legacy-name":
+            level_definition = "1 LEVELS 0"
+        elif label == "wrong-layer":
+            level_definition = "1 LEVELS 50"
+        elif label == "multiple-layers":
+            level_definition = "2 LEVELS -1 50"
+        vertical_method = (
+            "HEIGHT_FROM_SURFACE"
+            if label == "wrong-vertical-method"
+            else "SURFACE_LEVEL"
+        )
         ctl = (
             f"DSET ^{path.name}\nTITLE SILAM GrADS output\n"
             f"OPTIONS {byte_order}{' YREV' if label == 'reverse' else ''}\n"
             f"UNDEF -9.99e33\nXDEF {NX} LINEAR {x_start:.7f} 0.05\n"
-            f"YDEF {NY} LINEAR {lat[0]:.7f} 0.05\nZDEF 1 LEVELS 0\n"
+            f"YDEF {NY} LINEAR {lat[0]:.7f} 0.05\n"
+            f"ZDEF {level_definition}\n"
             f"TDEF 1 LINEAR 23:00Z09mar{metadata_year} 1hr\n"
             "VARS 1\n"
             f"ems_scale_p_001 0 99 99 0 emission_scaling {species}\n"
@@ -111,7 +142,7 @@ for label, failure in fixtures.items():
             "grid_type = LON_LAT\nlon_s_pole = 0\nlat_s_pole = -90\n"
             f"lon_start = {x_start}\nlat_start = {lat[0]}\n"
             f"nx = {NX}\nny = {NY}\ndx = 0.05\ndy = 0.05\n"
-            "vertical_method = SURFACE_LEVEL\nEND_LIST = general\n"
+            f"vertical_method = {vertical_method}\nEND_LIST = general\n"
             "LIST = ems_scale_p_001\n"
             f"quantity_short_name = ems_scale\nsubstance_name = {species}\n"
             "mode_distribution_type = FIXED_DIAMETER\n"
@@ -120,17 +151,38 @@ for label, failure in fixtures.items():
             encoding="utf-8",
         )
     # A different, later evaluated trial must not be used.
-    later = analysis_dir / f"control_da_{SUFFIX}_03.grads"
+    later = analysis_dir / f"control_da_{suffix}_03.grads"
     np.full((NY, NX), 3, dtype="<f4").tofile(later)
     native_log = fixture / "EXP2/native.log"
-    native_log.write_text(
-        f"DA: Analysis time: {YEAR}-03-09 23:00:0.0\n"
-        "DA: Applying iteration (L-curve): 2\n"
-        f"DA: Analysis written to {analysis}\n",
-        encoding="utf-8",
+    # The native logs include a compile-time diff before the runtime.
+    diff_header = (
+        "diff --git a/source/da_driver.silam.mod.f90 "
+        "b/source/da_driver.silam.mod.f90\n"
+        "+ call msg('fallback to background')\n"
+        "+ call da_msg('Applying iteration (cost): 3')\n"
     )
+    analysis_time = "23:00:0.0"
+    if label == "wrong-log-time":
+        analysis_time = "22:00:0.0"
+    runtime = (
+        "Serial version\n"
+        "Analysis time:1800-01-01 00:00:0.0\n"
+        f"4DVAR: Analysis time: {YEAR}-03-09 {analysis_time}\n"
+        "4DVAR: Applying iteration (L-curve):2\n"
+        f"4DVAR: Analysis written to {analysis}\n"
+    )
+    if label == "runtime-fallback":
+        runtime += "4DVAR: fallback to background\n"
+    elif label == "duplicate-analysis-time":
+        runtime += f"4DVAR: Analysis time: {YEAR}-03-09 22:00:0.0\n"
+    elif label == "duplicate-banner":
+        runtime += "Serial version\n"
+    elif label == "missing-banner":
+        runtime = runtime.removeprefix("Serial version\n")
+    native_log.write_text(diff_header + runtime, encoding="utf-8")
     (fixture / "EXP2/run.log").write_text(
-        f"Log file: {native_log}\n", encoding="utf-8"
+        diff_header + f"Serial version\nLog file: {native_log}\n",
+        encoding="utf-8",
     )
     mask_path, ratio_path = fixture / "mask.nc", fixture / "bias_ratio.nc"
     for path in (mask_path, ratio_path):

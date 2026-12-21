@@ -42,32 +42,50 @@ lat = 47.025 + 0.05 * np.arange(NY)
 TOL = 5e-6
 MIN_VAR_TOKENS = 3
 SPECIES = "POLLEN_BIRCH"
-DATE_SUFFIX = f"{year}-03-09_23_00_00_UTC"
 analysis_files = list(analysis_dir.glob("analysis_da_*.grads"))
 if len(analysis_files) != 1:
     parser.exit(1, f"{year}: expected unique analysis in {analysis_dir}\n")
 analysis_path = analysis_files[0]
-if analysis_path.name != f"analysis_da_{DATE_SUFFIX}.grads":
+# SILAM formats the fractional second separator as an underscore.
+# Accept the equivalent whole-second spelling in historical fixtures.
+date_suffix = analysis_path.stem.removeprefix("analysis_da_")
+if date_suffix not in {
+    f"{year}-03-09_23_00_0_0_UTC",
+    f"{year}-03-09_23_00_00_UTC",
+}:
     parser.exit(1, f"{year}: analysis year/time mismatch: {analysis_path}\n")
 
 case = analysis_dir.parent
 run_log = case / "run.log"
 if not run_log.is_file():
     parser.exit(1, f"{year}: missing run log {run_log}\n")
+serial_banner = re.compile(r"(?m)^[ \t]*Serial version[ \t]*$")
+stdout = run_log.read_text(encoding="utf-8", errors="replace")
+stdout_banners = list(serial_banner.finditer(stdout))
+if len(stdout_banners) != 1:
+    parser.exit(1, f"{year}: missing unique stdout runtime banner\n")
 log_names = re.findall(
     r"(?m)^[ \t]*(?:Log file|Keeping log file):[ \t]*([^\n]+)",
-    run_log.read_text(encoding="utf-8", errors="replace"),
+    stdout[stdout_banners[0].end() :],
 )
 if len(log_names) != 1:
     parser.exit(1, f"{year}: missing unique native analysis log\n")
 native_log = case / log_names[0].strip()
 if not native_log.is_file():
     parser.exit(1, f"{year}: missing analysis log {native_log}\n")
-log = native_log.read_text(encoding="utf-8", errors="replace")
+native_text = native_log.read_text(encoding="utf-8", errors="replace")
+banners = list(serial_banner.finditer(native_text))
+if len(banners) != 1:
+    parser.exit(1, f"{year}: missing unique native runtime banner\n")
+# The log prefix includes the build-time Git diff and DA messages.
+log = native_text[banners[0].end() :]
+da_prefix = r"(?m)^[ \t]*(?:DA|4DVAR):[ \t]*"
 selected = re.findall(
-    r"Applying iteration\s*\((?:cost|L-curve)\):\s*(\d+)", log
+    da_prefix + r"Applying iteration\s*\((?:cost|L-curve)\):\s*(\d+)", log
 )
-written = re.findall(r"(?m)Analysis written to\s+([^\r\n]+\.grads)\s*$", log)
+written = re.findall(
+    da_prefix + r"Analysis written to\s+([^\r\n]+\.grads)\s*$", log
+)
 if (
     len(selected) != 1
     or len(written) != 1
@@ -82,14 +100,16 @@ if (
 ):
     parser.exit(1, f"{year}: missing unique successful selected analysis\n")
 iteration = int(selected[0])
-selected_path = analysis_dir / f"control_da_{DATE_SUFFIX}_{iteration:02}.grads"
+selected_path = analysis_dir / f"control_da_{date_suffix}_{iteration:02}.grads"
 if iteration <= 0 or not selected_path.is_file():
     parser.exit(1, f"{year}: missing selected round {iteration}\n")
-if re.findall(
-    r"Analysis time:\s*(\d{4}-\d\d-\d\d)\s+23:00:0{1,2}(?:\.0+)?\s*$",
-    log,
-    re.MULTILINE,
-) != [f"{year}-03-09"]:
+analysis_times = re.findall(
+    da_prefix + r"Analysis time:[ \t]*([^\r\n]+)$", log
+)
+if len(analysis_times) != 1 or not re.fullmatch(
+    rf"{year}-03-09[ \t]+23:00:0{{1,2}}(?:\.0+)?[ \t]*",
+    analysis_times[0],
+):
     parser.exit(1, f"{year}: native analysis year/time mismatch\n")
 
 fields = []
@@ -121,7 +141,10 @@ for path in (analysis_path, selected_path):
         or len(re.findall(r"(?mi)^TDEF\b", ctl)) != 1
     ):
         parser.exit(1, f"{year}: GrADS year/time mismatch {path}\n")
-    if not re.search(r"(?mi)^ZDEF\s+1\s+LEVELS\s+0(?:\.0+)?\s*$", ctl):
+    if (
+        not re.search(r"(?mi)^ZDEF\s+1\s+LEVELS\s+(?:-1|0)(?:\.0+)?\s*$", ctl)
+        or len(re.findall(r"(?mi)^ZDEF\b", ctl)) != 1
+    ):
         parser.exit(1, f"{year}: expected surface GrADS field {path}\n")
 
     var_blocks = re.findall(r"(?msi)^VARS\s+1\s*\n(.*?)^ENDVARS\s*$", ctl)
